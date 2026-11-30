@@ -17,7 +17,6 @@ public class SceneGameLink : MonoBehaviour
 
     private void OnEnable()
     {
-        UIState.GameplayInputBlockedChanged += SetInputBlocked;
         if (gameManager == null)
         {
             Debug.LogError("SceneGameLink에 GameManager를 연결하세요.", this);
@@ -28,6 +27,12 @@ public class SceneGameLink : MonoBehaviour
             Debug.LogError("SceneGameLink에 Player를 연결하세요.", this);
             return;
         }
+        if (input == null)
+        {
+            Debug.LogError("SceneGameLink에 InputManager를 연결하세요.", this);
+            return;
+        }
+        UIState.GameplayInputBlockedChanged += SetInputBlocked;
         gameManager.SetPlayerTarget(player.transform);
         gameManager.InitializationCompleted += Initialize;
         gameManager.StageChanging += SuspendPlayer;
@@ -118,6 +123,7 @@ public class SceneGameLink : MonoBehaviour
         gateUI.BeginStage(gameManager.StageNumber, gameManager.GateCount);
         GameUI.Quest.SetReward("boss", bossQuestReward);
         if (gameManager.AreGatesActive) gateUI.GateOpened();
+        BgmVolumeController.Instance?.PlayGame();
         // 봉쇄가 확정되는 곳에서 gateUI.GateSealed()를 호출합니다.
     }
 
@@ -143,10 +149,17 @@ public class SceneGameLink : MonoBehaviour
         GameUI.Screens.CloseAll();
         GameUI.HUD.Visible = false;
         GameUI.Screens.ShowTitle(false);
+        BgmVolumeController.Instance?.PlayTitle();
     }
 
     private void SetInputBlocked(bool blocked)
     {
+        // 씬 종료 중에는 UI가 파괴된 입력 컴포넌트보다 늦게 OnDisable될 수 있다.
+        if (this == null || input == null || player == null)
+        {
+            UIState.GameplayInputBlockedChanged -= SetInputBlocked;
+            return;
+        }
         bool canPlay = initialized && player.gameObject.activeInHierarchy && !blocked;
         input.enabled = canPlay;
         player.enabled = canPlay;

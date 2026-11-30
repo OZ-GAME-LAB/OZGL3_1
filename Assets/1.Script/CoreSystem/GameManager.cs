@@ -64,6 +64,9 @@ public class GameManager : BaseManager
             return;
 
         isLoading = true;
+        float loadingStartedAt = Time.realtimeSinceStartup;
+        OZ.UI.Contracts.GameUI.Flow.ShowLoading("게임 준비 중");
+        await UniTask.Yield(); // 로딩 화면을 먼저 그린 뒤 리소스 초기화
         try
         {
             await InitializeManagersAsync();
@@ -75,6 +78,10 @@ public class GameManager : BaseManager
             isLoading = false;
         }
         InitializationCompleted?.Invoke();
+        float remaining = 3f - (Time.realtimeSinceStartup - loadingStartedAt);
+        if (remaining > 0f)
+            await UniTask.Delay((int)(remaining * 1000f), ignoreTimeScale: true);
+        OZ.UI.Contracts.GameUI.Flow.HideLoading();
         //await GameManager.Instance.UIManager.OpenMainMenuUIAsync();
     }
 

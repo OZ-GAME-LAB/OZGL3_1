@@ -44,7 +44,6 @@ namespace OZ.UI
         {
             if (card.Data == null) return;
             ((RectTransform)card.transform).Punch(0.15f);
-            Close();
             UIRequests.RaiseClassSelected(card.Data.playerClass);
         }
     }

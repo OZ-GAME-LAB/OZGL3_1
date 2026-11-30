@@ -1,3 +1,5 @@
+using System;
+using System.Collections;
 using UnityEngine;
 using UnityEngine.Events;
 
@@ -22,6 +24,8 @@ namespace OZ.UI.Contracts
         public bool fadeOnMapChange = true;
         [Tooltip("어두워지는 시간 = 밝아지는 시간 (초)")]
         [Min(0f)] public float fadeDuration = 0.35f;
+        [SerializeField, Min(0f)] float minimumLoadingSeconds = 3f;
+        bool _loadingMapChange;
 
         [Header("연결")]
         [Tooltip("타이틀 '새 게임'")] public UnityEvent onNewGame = new UnityEvent();
@@ -65,12 +69,29 @@ namespace OZ.UI.Contracts
         /// <summary>연결된 처리가 있으면 화면이 어두운 동안 실행, 없거나 페이드를 끄면 바로 실행</summary>
         void MapChange(UnityEventBase evt, System.Action invoke)
         {
-            if (!fadeOnMapChange || fadeDuration <= 0f || evt.GetPersistentEventCount() == 0)
+            if (evt.GetPersistentEventCount() == 0 || minimumLoadingSeconds <= 0f)
             {
                 invoke();
                 return;
             }
-            GameUI.Flow.Transition(invoke, fadeDuration);
+            if (_loadingMapChange) return;
+            StartCoroutine(LoadMap(invoke));
+        }
+
+        IEnumerator LoadMap(Action invoke)
+        {
+            _loadingMapChange = true;
+            float startedAt = Time.realtimeSinceStartup;
+            GameUI.Flow.ShowLoading("스테이지 준비 중");
+            // FlowOverlayView가 0.2초 동안 나타난 뒤 스테이지를 만든다.
+            // 한 프레임만 기다리면 반투명 로딩 화면 아래로 게임이 잠깐 보인다.
+            yield return new WaitForSecondsRealtime(0.25f);
+            try { invoke(); }
+            catch (Exception e) { Debug.LogException(e, this); }
+            float remaining = minimumLoadingSeconds - (Time.realtimeSinceStartup - startedAt);
+            if (remaining > 0f) yield return new WaitForSecondsRealtime(remaining);
+            GameUI.Flow.HideLoading();
+            _loadingMapChange = false;
         }
     }
 }
