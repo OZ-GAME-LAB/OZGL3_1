@@ -8,7 +8,7 @@ namespace OZ.UI.EditorTools
 {
     /// <summary>
     /// Setup 4단계: UIRoot 프리팹 자동 생성 (UI/Prefabs/UIRoot.prefab).
-    /// HUD · 보스바 · 토스트 · 미니맵 + 모든 창(타이틀/계열선택/스킬/인벤토리/지도/일시정지/대화/사망/데모종료).
+    /// HUD · 보스바 · 토스트 · 미니맵 + 모든 창(타이틀/계열선택/스킬/지도/일시정지/대화/사망/데모종료).
     /// 다시 실행하면 프리팹을 새로 만든다 (수작업 수정은 프리팹 Variant로 하는 것을 권장).
     /// </summary>
     internal static class OZUIRootBuilder
@@ -26,7 +26,13 @@ namespace OZ.UI.EditorTools
             {
                 var manager = root.AddComponent<UIManager>();
                 root.AddComponent<UIInputRouter>();
+                var sfx = root.AddComponent<UISoundPlayer>(); // v0.6 UI 효과음
+                sfx.soundSet = AssetDatabase.LoadAssetAtPath<UISoundSet>(OZUISoundSetup.SetPath) ?? OZUISoundSetup.Run();
                 var mapCtrl = root.AddComponent<MapController>();
+                // v1.3 튜토리얼 (GameUI.Tutorial) — 화면은 실행 중 코드로 만든다. 여기선 글꼴만 지정
+                var tutorial = root.AddComponent<TutorialDirector>();
+                tutorial.titleFont = UIB.Title; tutorial.bodyFont = UIB.Body; tutorial.smallFont = UIB.Small;
+                tutorial.panelSprite = UIB.Px("Panels/Blue/Panel");
 
                 // UIManager.Awake가 레이어를 만들지만, 프리팹 안에서 미리 배치하려고 직접 생성
                 Transform hudLayer = Layer(root.transform, UILayer.HUD);
@@ -41,12 +47,16 @@ namespace OZ.UI.EditorTools
                 BuildDamageFx(hudLayer); // HUD보다 먼저 = 뒤에 그려짐 (숫자가 HUD 패널을 가리지 않게)
                 var minimap = BuildHud(hudLayer, overlayLayer);
                 BuildBoss(cineLayer);
+                BuildRankUp(cineLayer); // v0.7 랭크 승급 팡파레 연출
                 BuildToast(toastLayer);
 
                 BuildTitle(fullLayer);
                 BuildClassSelect(fullLayer);
                 BuildSkillTreeWindow(screenLayer); // v0.4: 카드형 SkillWindow → 노드형 스킬 트리
-                BuildInventory(screenLayer);
+                // v0.9: 인벤토리 창 제외 — 기획서 "복잡한 인벤토리 범위 밖", 아이템은 1~4 고정 슬롯 + 수량만
+                // BuildInventory(screenLayer);
+                BuildShop(screenLayer); // v1.0 임시 상점 (NPC → GameUI.Shop.Open)
+                BuildStatus(screenLayer); // v1.0 기획서 v0.5 상태창 (Tab) — 스탯·퀘스트·상점·스킬·지도
                 var fullMap = BuildMapWindow(screenLayer, mapCtrl);
                 BuildPause(screenLayer);
                 BuildDialogue(popupLayer);
@@ -56,6 +66,7 @@ namespace OZ.UI.EditorTools
                 BuildFlow(overlayLayer); // v0.5: 로딩·페이드·스테이지 시작 띠 (맨 위)
 
                 mapCtrl.renderers = new[] { minimap, fullMap };
+                AssignSelectableSounds(root);
 
                 var prefab = PrefabUtility.SaveAsPrefabAsset(root, PrefabPath);
                 Debug.Log("[OZ UI] UIRoot 프리팹 생성 → " + PrefabPath, prefab);
@@ -133,15 +144,32 @@ namespace OZ.UI.EditorTools
             return bar;
         }
 
-        static CooldownRadial Radial(Transform parent, RectTransform punch, Graphic flash, float size, bool label = true)
+        static CooldownRadial Radial(Transform parent, RectTransform punch, Graphic flash, float size, bool label = true, Graphic dim = null)
         {
-            var overlay = UIB.Solid("Cooldown", parent, new Color(0f, 0f, 0f, 0.6f)).Filled(Image.FillMethod.Radial360, (int)Image.Origin360.Top);
+            var overlay = UIB.Solid("Cooldown", parent, new Color(0.01f, 0.02f, 0.06f, dim != null ? 0.7f : 0.6f)).Filled(Image.FillMethod.Radial360, (int)Image.Origin360.Top);
             overlay.fillClockwise = false;
             overlay.rectTransform.Place(0.5f, 0.5f, 0, 0, size, size);
             var cd = overlay.gameObject.AddComponent<CooldownRadial>();
             cd.overlay = overlay;
             cd.punchTarget = punch;
             cd.flashTarget = flash;
+            if (dim != null)
+            {
+                // v0.7: 대기 중 아이콘 어둡게 + 남은 영역 경계를 따라 도는 밝은 바늘 + 완료 시 흰 점멸
+                cd.dimTarget = dim;
+                var hand = UIB.Rect("SweepHand", parent);
+                hand.anchorMin = hand.anchorMax = new Vector2(0.5f, 0.5f);
+                hand.pivot = new Vector2(0.5f, 0f);
+                hand.anchoredPosition = Vector2.zero;
+                hand.sizeDelta = new Vector2(1f, size * 0.5f);
+                UIB.Solid("Line", hand, new Color(1f, 0.92f, 0.6f, 0.95f)).rectTransform.Stretch();
+                hand.gameObject.SetActive(false);
+                cd.sweepHand = hand;
+                var ready = UIB.Solid("ReadyFlash", parent, new Color(1f, 1f, 1f, 0f));
+                ready.rectTransform.Place(0.5f, 0.5f, 0, 0, size, size);
+                ready.enabled = false;
+                cd.readyFlash = ready;
+            }
             if (label)
             {
                 var t = UIB.Small10("Seconds", overlay.transform, "", TextAlignmentOptions.Center, Color.white);
@@ -233,6 +261,13 @@ namespace OZ.UI.EditorTools
             hud.group = UIB.Group(hudRt.gameObject);
             hud.group.blocksRaycasts = false;
 
+            // ── v0.7: 저체력 비네트 · 화면 밖 화살표 · 상호작용 안내 (HUD 패널보다 뒤에 그려지게 먼저 생성) ──
+            hud.lowHealth = BuildLowHealth(hudRt);
+            hud.healFlash = BuildHealFlash(hudRt);
+            hud.buffEdges = BuildBuffEdges(hudRt);
+            hud.indicators = BuildIndicators(hudRt);
+            hud.prompt = BuildPrompt(hudRt);
+
             // ── 좌상단: 초상화 칸 + HP 바(Sci-Fi Hud_Lifebar B) + 레벨/랭크/경험치 ──
             //  [초상화 34×34] [HP 바 106×26] 62/100
             //  [E급]          Lv.3
@@ -242,8 +277,7 @@ namespace OZ.UI.EditorTools
             // v0.4: 밝은 배경(역 간판·조명)이 뒤로 지나가도 읽히게 반투명 바탕 (오른쪽으로 갈수록 옅게 보이도록 2단)
             var tlBack = UIB.Solid("Backdrop", tl, new Color(0.02f, 0.03f, 0.07f, 0.45f));
             tlBack.rectTransform.Place(0, 1, -4, 4, 196, 58);
-            var tlBackFade = UIB.Solid("BackdropFade", tl, new Color(0.02f, 0.03f, 0.07f, 0.2f));
-            tlBackFade.rectTransform.Place(0, 1, 192, 4, 16, 58);
+            // v1.5: 오른쪽 옅은 꼬리(BackdropFade) 없앰 — 아래 퀘스트 판과 같은 직선 끝
 
             var pFrameSprite = UIB.HudArt("PortraitFrame");
             var pFrame = UIB.Img("PortraitFrame", tl, pFrameSprite ?? UIB.Fallback, pFrameSprite != null ? Color.white : new Color(0f, 0.14f, 0.17f));
@@ -274,15 +308,19 @@ namespace OZ.UI.EditorTools
             health.flaskFill = null;
             health.flaskSteps = new Sprite[0];
             health.flashTarget = hpFill;
+            // v0.7 체력 상태 색 (하늘 → 노랑 → 빨강)
+            health.stateFill = hpFill;
+            health.normalSprite = hpFill.sprite;
+            health.cautionSprite = UIB.HudArt("HudLifebarB_Fill_Caution");
+            health.dangerSprite = UIB.HudArt("HudLifebarB_Fill_Danger");
+            health.barRoot = hpRoot;
 
             var hpText = UIB.Small10("HPText", tl, "100/100", TextAlignmentOptions.Left);
             hpText.rectTransform.Place(0, 1, 148, -12, 50, 12);
             health.valueText = hpText;
 
             var prog = tl.gameObject.AddComponent<ProgressionView>();
-            var lv = UIB.Body12("Level", tl, "Lv.1", TextAlignmentOptions.Left, UIB.Accent);
-            lv.rectTransform.Place(0, 1, 38, -31, 60, 13);
-            prog.levelText = lv;
+            // v1.0 기획서 v0.5: 레벨·경험치 없음 → Lv 글자·EXP 막대 제거 (헌터 랭크 배지만 유지)
             var rankBadge = UIB.Panel("RankBadge", tl, "Panels/Blue/Panel");
             rankBadge.raycastTarget = false;
             rankBadge.rectTransform.Place(0, 1, 2, -37, 30, 15); // 초상화 바로 아래
@@ -290,28 +328,14 @@ namespace OZ.UI.EditorTools
             rank.rectTransform.Stretch();
             prog.rankText = rank;
             prog.rankBadge = rankBadge.rectTransform;
-            var exp = Bar("EXPBar", tl, "MinimalBar", 106, 6, 1, new Color(0.55f, 0.85f, 1f));
-            exp.GetComponent<RectTransform>().Place(0, 1, 38, -46, 106, 6);
-            exp.trailDelay = 0.05f;
-            prog.expBar = exp;
             // SP 표시는 HUD에서 뺌 (스킬 창에서만 표시)
 
-            // ── 상단 중앙: 게이트 현황 + 안내 문구 ──
-            var gateRt = UIB.Panel("GateStatus", hudRt, "Panels/Blue/Panel");
-            gateRt.raycastTarget = false;
-            gateRt.rectTransform.Place(0.5f, 1, 0, -6, 124, 30);
-            var gate = gateRt.gameObject.AddComponent<GateStatusView>();
-            var gc = UIB.Body12("Count", gateRt.transform, "게이트 0/3", TextAlignmentOptions.Center);
-            gc.rectTransform.Place(0.5f, 1, 0, -2, 120, 13);
-            var gs = UIB.Small10("State", gateRt.transform, "게이트 활성", TextAlignmentOptions.Center, UIB.Dim);
-            gs.rectTransform.Place(0.5f, 1, 0, -15, 120, 11);
-            gate.countText = gc;
-            gate.stateText = gs;
-            gate.punchTarget = gateRt.rectTransform;
-            var ready = UIB.Body12("BossReady", hudRt, "▶ 보스 구역 개방", TextAlignmentOptions.Center, new Color(1f, 0.45f, 0.45f));
-            ready.rectTransform.Place(0.5f, 1, 0, -38, 160, 13);
-            ready.gameObject.SetActive(false);
-            gate.bossReady = ready.gameObject;
+            // ── 좌상단 체력 블록 아래: 퀘스트 목록 (v0.6: 상단 가운데 게이트 패널 대체) ──
+            //  ▌퀘스트              Tab 상태창
+            //  □ 게이트 봉쇄             1 / 2
+            //    ▬▬▬▬▬▬▬────────────
+            //  □ 보스 처치            게이트 후
+            hud.quests = BuildQuestList(hudRt);
 
             var guide = UIB.Rect("Guide", hudRt).Place(0.5f, 1, 0, -64, 400, 20);
             hud.guideGroup = UIB.Group(guide.gameObject);
@@ -336,28 +360,35 @@ namespace OZ.UI.EditorTools
             bannerView.subtitleText = bSub;
             hud.banner = bannerView;
 
+            // ── v0.7: 위쪽 가운데 지역 이름 ──
+            hud.areaName = BuildAreaName(hudRt);
+
             // ── 우상단: 미니맵 ──
             var mmFrame = UIB.Panel("Minimap", hudRt, "Panels/Blue/Panel");
             mmFrame.raycastTarget = false;
             mmFrame.rectTransform.Place(1, 1, -8, -8, 104, 70);
+            hud.minimapRoot = mmFrame.rectTransform; // v1.3 HudPart.Minimap
             var minimap = MapView(mmFrame.transform, 6f, true, 4);
+            hud.systemAlarm = BuildSystemAlarm(hudRt);
+            _systemAlarm = hud.systemAlarm;
 
-            // ── 좌하단: Q/E/R + 1~4 (v0.4: 칸 22 → 36px, 아이콘 16px 2배) + 버프(단축키 줄 위) ──
-            //  [버프 20px …]                        ← y 80 (키 글자 위로 띄움, 겹침 없음)
-            //   Q    E    R      1    2    3    4   ← 키 글자
-            //  [36] [36] [36]   [36] [36] [36] [36]  ← y 20
-            //   ·    ·    ·                         ← 스킬 단계 점
-            var bottom = UIB.Rect("BottomLeft", hudRt).Place(0, 0, 8, 8, 300, 62);
+            // ── 하단 양손 분리 (v0.7: 스킬 ↔ 아이템 자리 바꿈) ──
+            //                                                        [… 버프 20px]  ← 우하단 y 80
+            //   Q    E    R                                 1    2    3    4
+            //  [36] [36] [36]  (스킬, 좌하단)              [36] [36] [36] [36]  (아이템, 우하단)
+            var bottom = UIB.Rect("BottomLeft", hudRt).Place(0, 0, 8, 8, 116, 62);
             var skillBar = bottom.gameObject.AddComponent<SkillBarView>();
             for (int i = 0; i < 3; i++) skillBar.slots[i] = SkillSlot(bottom, (SkillSlot)i, i * 40f);
+            hud.weapon = WeaponSlot(bottom, 126f); // v1.4 평타 무기 칸 (R 오른쪽)
 
-            var itemsRt = UIB.Rect("Items", bottom).Place(0, 0, 130, 0, 160, 62);
+            var bottomRight = UIB.Rect("BottomRight", hudRt).Place(1, 0, -8, 8, 153, 62);
+            var itemsRt = UIB.Rect("Items", bottomRight).Place(0, 0, 0, 0, 153, 62);
             var itemBar = itemsRt.gameObject.AddComponent<ItemBarView>();
             for (int i = 0; i < 4; i++) itemBar.slots[i] = ItemSlot(itemsRt, i, i * 39f);
 
-            var buffRt = UIB.Rect("Buffs", hudRt).Place(0, 0, 8, 80, 200, 20);
+            var buffRt = UIB.Rect("Buffs", hudRt).Place(1, 0, -8, 80, 200, 20);
             var hl = buffRt.gameObject.AddComponent<HorizontalLayoutGroup>();
-            hl.spacing = 2; hl.childAlignment = TextAnchor.LowerLeft;
+            hl.spacing = 2; hl.childAlignment = TextAnchor.LowerRight;
             hl.childControlWidth = hl.childControlHeight = false;
             hl.childForceExpandWidth = hl.childForceExpandHeight = false;
             var buffs = buffRt.gameObject.AddComponent<BuffTrayView>();
@@ -373,7 +404,7 @@ namespace OZ.UI.EditorTools
 
             hud.health = health;
             hud.progression = prog;
-            hud.gate = gate;
+            hud.gate = null; // v0.6: 게이트는 퀘스트 목록으로
             hud.skills = skillBar;
             hud.items = itemBar;
             hud.buffs = buffs;
@@ -386,6 +417,327 @@ namespace OZ.UI.EditorTools
             return minimap;
         }
 
+        static SystemAlarmView _systemAlarm;
+
+        // ───────────── v0.7 ─────────────
+
+        // 화면 위쪽 가운데:      서울 거리
+        //               ─────────┼─────────   (가운데서 양옆으로 펼쳐짐)
+        //                      1스테이지
+        static AreaNameView BuildAreaName(Transform hudRt)
+        {
+            var root = UIB.Rect("AreaName", hudRt).Place(0.5f, 1, 0, -12, 240, 44);
+            var view = root.gameObject.AddComponent<AreaNameView>();
+            view.group = UIB.Group(root.gameObject);
+            view.group.alpha = 0f;
+            view.group.blocksRaycasts = false;
+            var content = UIB.Rect("Content", root).Stretch();
+            view.content = content;
+
+            var shade = UIB.Solid("Shade", content, new Color(0.02f, 0.03f, 0.07f, 0.35f));
+            shade.rectTransform.Place(0.5f, 1, 0, -1, 180, 20);
+            var name = UIB.Title15("Name", content, "서울 거리", TextAlignmentOptions.Center, Color.white);
+            name.rectTransform.Place(0.5f, 1, 0, -2, 240, 18);
+            name.textWrappingMode = TextWrappingModes.NoWrap;
+            view.nameText = name;
+
+            var lineColor = new Color(UIB.Accent.r, UIB.Accent.g, UIB.Accent.b, 0.75f);
+            var left = UIB.Solid("LineLeft", content, lineColor).rectTransform;
+            left.anchorMin = left.anchorMax = new Vector2(0.5f, 1f);
+            left.pivot = new Vector2(1f, 0.5f);
+            left.anchoredPosition = new Vector2(0, -22);
+            left.sizeDelta = new Vector2(80, 1);
+            var right = UIB.Solid("LineRight", content, lineColor).rectTransform;
+            right.anchorMin = right.anchorMax = new Vector2(0.5f, 1f);
+            right.pivot = new Vector2(0f, 0.5f);
+            right.anchoredPosition = new Vector2(0, -22);
+            right.sizeDelta = new Vector2(80, 1);
+            view.lineLeft = left;
+            view.lineRight = right;
+
+            var sub = UIB.Small10("Subtitle", content, "", TextAlignmentOptions.Center, UIB.Dim);
+            sub.rectTransform.Place(0.5f, 1, 0, -25, 240, 12);
+            sub.textWrappingMode = TextWrappingModes.NoWrap;
+            sub.gameObject.SetActive(false);
+            view.subtitleText = sub;
+            return view;
+        }
+
+        static LowHealthView BuildLowHealth(Transform hudRt)
+        {
+            var art = UIB.HudArt("LowHealthVignette");
+            var vig = UIB.Img("LowHealthVignette", hudRt, art ?? UIB.White, new Color(0.85f, 0.04f, 0.08f, 0f));
+            vig.rectTransform.Stretch();
+            vig.enabled = false;
+            var view = vig.gameObject.AddComponent<LowHealthView>();
+            view.vignette = vig;
+            return view;
+        }
+
+        // 랭크 승급 연출 (Cinematic 레이어 — HUD·창 위, 사망·타이틀 아래)
+        static void BuildRankUp(Transform layer)
+        {
+            var root = UIB.Rect("RankUp", layer).Stretch();
+            var view = root.gameObject.AddComponent<RankUpView>();
+            view.group = UIB.Group(root.gameObject);
+            view.group.alpha = 0f;
+            view.group.blocksRaycasts = false;
+            view.group.interactable = false;
+
+            var flash = UIB.Solid("Flash", root, new Color(1f, 0.85f, 0.3f, 0f));
+            flash.rectTransform.Stretch();
+            view.flash = flash;
+
+            var content = UIB.Rect("Content", root).Place(0.5f, 0.5f, 0, 24, 240, 160);
+            view.content = content;
+            var rays = UIB.Img("Rays", content, UIB.HudArt("RankUpRays") ?? UIB.White, new Color(1f, 0.85f, 0.3f, 0f));
+            rays.rectTransform.Place(0.5f, 0.5f, 0, 0, 128, 128);
+            view.rays = rays.rectTransform;
+            view.raysImage = rays;
+            var ringSprite = UIB.HudArt("RankUpRing") ?? UIB.White;
+            view.rings = new Image[2];
+            for (int i = 0; i < 2; i++)
+            {
+                var ring = UIB.Img("Ring" + i, content, ringSprite, new Color(1f, 0.85f, 0.3f, 0f));
+                ring.rectTransform.Place(0.5f, 0.5f, 0, 0, 48, 48);
+                view.rings[i] = ring;
+            }
+
+            var sparkRoot = UIB.Rect("Sparks", content).Place(0.5f, 0.5f, 0, 0, 1, 1);
+            var spark = UIB.Solid("Spark", sparkRoot, Color.white);
+            spark.rectTransform.Place(0.5f, 0.5f, 0, 0, 3, 3);
+            view.sparkTemplate = spark;
+
+            var badge = UIB.Panel("Badge", content, "Panels/Blue/Panel");
+            badge.raycastTarget = false;
+            badge.rectTransform.Place(0.5f, 0.5f, 0, 0, 48, 48);
+            view.badge = badge.rectTransform;
+            var mask = UIB.Rect("Mask", badge.transform).Stretch(3, 3, 3, 3);
+            mask.gameObject.AddComponent<RectMask2D>();
+            view.rankMask = mask;
+            var oldRank = UIB.Text("OldRank", mask, "F", UIB.Title, 28, TextAlignmentOptions.Center, Color.white);
+            oldRank.rectTransform.Place(0.5f, 0.5f, 0, 0, 42, 42);
+            view.oldRankText = oldRank;
+            var newRank = UIB.Text("NewRank", mask, "E", UIB.Title, 28, TextAlignmentOptions.Center, UIB.Accent);
+            newRank.rectTransform.Place(0.5f, 0.5f, 0, -40, 42, 42);
+            view.newRankText = newRank;
+
+            var arrow = UIB.Img("UpArrow", content, UIB.HudArt("IndicatorArrow") ?? UIB.White, UIB.Accent);
+            arrow.rectTransform.Place(0.5f, 0.5f, 34, -6, 12, 12);
+            arrow.rectTransform.localEulerAngles = new Vector3(0, 0, 90);
+            view.upArrow = arrow.rectTransform;
+
+            var title = UIB.Text("Title", content, "RANK UP!", UIB.Title, 28, TextAlignmentOptions.Center, UIB.Accent);
+            title.rectTransform.Place(0.5f, 0.5f, 0, -46, 320, 30);
+            title.textWrappingMode = TextWrappingModes.NoWrap;
+            view.titleText = title;
+            var sub = UIB.Body12("Sub", content, "헌터 랭크 승급", TextAlignmentOptions.Center, Color.white);
+            sub.rectTransform.Place(0.5f, 0.5f, 0, -68, 320, 14);
+            sub.textWrappingMode = TextWrappingModes.NoWrap;
+            view.subText = sub;
+        }
+
+        // 회복 순간 초록 비네트 (저체력 비네트와 같은 그림, 색만 초록)
+        static HealFlashView BuildHealFlash(Transform hudRt)
+        {
+            var art = UIB.HudArt("LowHealthVignette");
+            var vig = UIB.Img("HealVignette", hudRt, art ?? UIB.White, new Color(0.25f, 0.95f, 0.45f, 0f));
+            vig.rectTransform.Stretch();
+            vig.enabled = false;
+            var view = vig.gameObject.AddComponent<HealFlashView>();
+            view.vignette = vig;
+            return view;
+        }
+
+        // 버프 테두리: 9-slice 빛 테두리 하나에서 버프 색이 번갈아 점멸
+        static BuffEdgeView BuildBuffEdges(Transform hudRt)
+        {
+            var root = UIB.Rect("BuffEdges", hudRt).Stretch();
+            var view = root.gameObject.AddComponent<BuffEdgeView>();
+            var art = UIB.HudArt("BuffEdgeGlow");
+            var tpl = UIB.Img("BuffEdge", root, art ?? UIB.White, new Color(1f, 1f, 1f, 0f));
+            tpl.type = Image.Type.Sliced;
+            tpl.fillCenter = false;
+            tpl.rectTransform.Stretch();
+            tpl.enabled = false;
+            view.template = tpl;
+            return view;
+        }
+
+        // 화면 밖 화살표: [▶] 화살표가 화면 가장자리, 그 안쪽에 아이콘 칸, 아래에 거리
+        static OffscreenIndicatorView BuildIndicators(Transform hudRt)
+        {
+            var area = UIB.Rect("Indicators", hudRt).Stretch();
+            var view = area.gameObject.AddComponent<OffscreenIndicatorView>();
+            view.area = area;
+            view.gateIcon = UIB.Art("Map_Gate");
+            view.bossIcon = UIB.Art("Map_Boss");
+            view.objectiveIcon = UIB.Art("Map_Marker");
+
+            var item = UIB.Rect("IndicatorTemplate", area).Place(0.5f, 0.5f, 0, 0, 16, 16);
+            var iv = item.gameObject.AddComponent<IndicatorItemView>();
+            iv.group = UIB.Group(item.gameObject);
+            iv.group.blocksRaycasts = false;
+            var arrow = UIB.Img("Arrow", item, UIB.HudArt("IndicatorArrow") ?? UIB.White);
+            arrow.rectTransform.Place(0.5f, 0.5f, 0, 0, 12, 12);
+            iv.arrow = arrow.rectTransform;
+            iv.arrowImage = arrow;
+            var frame = UIB.Solid("IconFrame", item, new Color(0.4f, 0.86f, 1f, 0.9f));
+            frame.rectTransform.Place(0.5f, 0.5f, -14, 0, 16, 16);
+            iv.iconBack = frame;
+            var inner = UIB.Solid("Inner", frame.transform, new Color(0.03f, 0.05f, 0.1f, 0.92f));
+            inner.rectTransform.Place(0.5f, 0.5f, 0, 0, 14, 14);
+            var icon = UIB.Img("Icon", frame.transform, null);
+            icon.rectTransform.Place(0.5f, 0.5f, 0, 0, 10, 10);
+            icon.preserveAspect = true;
+            iv.icon = icon;
+            var label = UIB.Small10("Distance", item, "", TextAlignmentOptions.Center, new Color(0.4f, 0.86f, 1f));
+            label.rectTransform.Place(0.5f, 0.5f, -14, -12, 60, 12);
+            label.textWrappingMode = TextWrappingModes.NoWrap;
+            iv.label = label;
+            view.template = iv;
+            item.gameObject.SetActive(false);
+            return view;
+        }
+
+        // 상호작용 안내:  [F] 조사   (대상 머리 위, 월드 위치를 따라감)
+        static InteractPromptView BuildPrompt(Transform hudRt)
+        {
+            var area = UIB.Rect("PromptArea", hudRt).Stretch();
+            var root = UIB.Rect("Prompt", area).Place(0.5f, 0.5f, 0, 0, 1, 1);
+            var view = root.gameObject.AddComponent<InteractPromptView>();
+            view.group = UIB.Group(root.gameObject);
+            view.group.alpha = 0f;
+            view.group.blocksRaycasts = false;
+            var body = UIB.Rect("Body", root).Place(0.5f, 0, 0, 0, 120, 19);
+            view.body = body;
+            var back = UIB.Solid("Back", body, new Color(0.02f, 0.03f, 0.07f, 0.6f));
+            back.rectTransform.Place(0.5f, 0.5f, 0, 0, 60, 19);
+            view.back = back.rectTransform;
+            var cap = UIB.Panel("KeyCap", body, "Panels/Blue/Panel");
+            cap.raycastTarget = false;
+            cap.rectTransform.Place(0.5f, 0.5f, -20, 0, 15, 15);
+            view.keyCap = cap.rectTransform;
+            var key = UIB.Body12("Key", cap.transform, "F", TextAlignmentOptions.Center, UIB.Accent);
+            key.rectTransform.Stretch(0, 0, 0, 1);
+            key.textWrappingMode = TextWrappingModes.NoWrap;
+            view.keyText = key;
+            var action = UIB.Body12("Action", body, "조사", TextAlignmentOptions.Center, Color.white);
+            action.rectTransform.Place(0.5f, 0.5f, 10, 0, 40, 14);
+            action.textWrappingMode = TextWrappingModes.NoWrap;
+            view.actionText = action;
+            return view;
+        }
+
+        // 모든 버튼·토글·슬라이더에 소리. 직접 소리를 내는 칸(스킬 노드·인벤토리 칸)은 클릭 소리 없음
+        static void AssignSelectableSounds(GameObject root)
+        {
+            foreach (var sel in root.GetComponentsInChildren<Selectable>(true))
+            {
+                var s = sel.gameObject.GetComponent<UISelectableSound>() ?? sel.gameObject.AddComponent<UISelectableSound>();
+                string n = sel.name.ToLowerInvariant();
+                if (sel is Slider) { s.click = UISound.None; s.valueChange = UISound.Slider; }
+                else if (sel is Toggle) { s.click = UISound.None; s.valueChange = UISound.Tab; }
+                else if (sel.GetComponent<SkillNodeView>() != null || sel.GetComponent<InventorySlotView>() != null) s.click = UISound.None;
+                else if (sel.GetComponentInParent<StatusWindow>(true) != null) s.click = UISound.None; // 상태창: 탭·구매·장착 소리를 창이 직접 냄
+                else if (sel.GetComponent<ShopEntryView>() != null || sel.GetComponentInParent<ShopWindow>(true) != null && n == "buy") s.click = UISound.None; // 상점: 창이 구매/실패 소리를 직접 냄
+                else if (n.Contains("close") || n.Contains("back") || n.Contains("title") || n.Contains("cancel")) s.click = UISound.Back;
+                else if (n.Contains("tab") || n.Contains("arrow")) s.click = UISound.Tab;
+                else if (n.Contains("choose") || n.Contains("새 게임") || n.Contains("재도전") || n.Contains("계속하기")) s.click = UISound.Confirm;
+                else if (n.Contains("타이틀로") || n.Contains("닫기")) s.click = UISound.Back;
+                else s.click = UISound.Click;
+            }
+            // 창 소리: 타이틀·대화는 무음 (흐름 연출·대화 넘김 소리가 따로 있음)
+            foreach (var w in root.GetComponentsInChildren<UIWindow>(true))
+            {
+                if (w.screenId == ScreenId.Title || w.screenId == ScreenId.Dialogue) { w.openSound = UISound.None; w.closeSound = UISound.None; }
+                if (w.screenId == ScreenId.Death) w.closeSound = UISound.None;
+            }
+        }
+        static readonly Color HudBack = new Color(0.02f, 0.03f, 0.07f, 0.45f);
+
+        static QuestListView BuildQuestList(Transform hudRt)
+        {
+            var root = UIB.Rect("Quests", hudRt).Place(0, 1, 4, -66, 200, 80); // v1.5 폭을 체력 판(196)에 맞춤
+            var view = root.gameObject.AddComponent<QuestListView>();
+            view.group = UIB.Group(root.gameObject);
+            view.group.blocksRaycasts = false;
+            var back = UIB.Solid("Backdrop", root, HudBack);
+            back.rectTransform.Place(0, 1, 0, 0, 196, 50);
+            view.backdrop = back;
+            var accent = UIB.Accent;
+            var bar = UIB.Solid("HeaderMark", root, accent);
+            bar.rectTransform.Place(0, 1, 4, -3, 2, 9);
+            var head = UIB.Small10("Header", root, "퀘스트", TextAlignmentOptions.Left, accent);
+            head.rectTransform.Place(0, 1, 9, -1, 60, 12);
+            var hint = UIB.Small10("Hint", root, "Tab 상태창", TextAlignmentOptions.Right, new Color(0.45f, 0.5f, 0.62f));
+            hint.rectTransform.Place(1, 1, -8, -1, 60, 12);
+            view.rowsRoot = root;
+            view.headerHeight = 14f;
+            view.rowHeight = 17f;
+
+            // 줄 템플릿
+            var row = UIB.Rect("RowTemplate", root).Place(0, 1, 4, -14, 188, 17);
+            var rv = row.gameObject.AddComponent<QuestRowView>();
+            rv.group = UIB.Group(row.gameObject);
+            var box = UIB.Solid("Box", row, new Color(0.32f, 0.86f, 1f));
+            box.rectTransform.Place(0, 1, 1, -4, 7, 7);
+            var inner = UIB.Solid("Inner", box.transform, new Color(0.03f, 0.05f, 0.1f));
+            inner.rectTransform.Place(0.5f, 0.5f, 0, 0, 5, 5);
+            var check = UIB.Solid("Check", box.transform, Color.white);
+            check.rectTransform.Place(0.5f, 0.5f, 0, 0, 3, 3);
+            rv.box = box;
+            rv.check = check;
+            var title = UIB.Body12("Title", row, "게이트 봉쇄", TextAlignmentOptions.Left);
+            title.rectTransform.Place(0, 1, 12, -1, 104, 13);
+            title.textWrappingMode = TextWrappingModes.NoWrap;
+            title.overflowMode = TextOverflowModes.Overflow; // Ellipsis는 줄 높이(13px 칸 초과) 때문에 글자를 통째로 숨김
+            rv.title = title;
+            var right = UIB.Body12("Right", row, "0 / 2", TextAlignmentOptions.Right);
+            right.rectTransform.Place(1, 1, 0, -1, 56, 13);
+            right.textWrappingMode = TextWrappingModes.NoWrap;
+            rv.right = right;
+            var barBack = UIB.Solid("Bar", row, new Color(1f, 1f, 1f, 0.1f));
+            barBack.rectTransform.Place(0, 1, 12, -14, 176, 2);
+            var fill = UIB.Solid("Fill", barBack.transform, new Color(0.32f, 0.86f, 1f)).Filled(Image.FillMethod.Horizontal);
+            fill.rectTransform.Stretch();
+            fill.fillAmount = 0f;
+            rv.barBack = barBack;
+            rv.barFill = fill;
+            view.rowTemplate = rv;
+            return view;
+        }
+
+        // 지도(우상단 104×70) 바로 아래. RectMask2D로 위쪽을 잘라 "지도 밑에서 내려오는" 모양
+        static SystemAlarmView BuildSystemAlarm(Transform hudRt)
+        {
+            var root = UIB.Rect("SystemAlarm", hudRt).Place(1, 1, -8, -82, 104, 140);
+            root.gameObject.AddComponent<RectMask2D>();
+            var view = root.gameObject.AddComponent<SystemAlarmView>();
+
+            var card = UIB.Solid("CardTemplate", root, new Color(0.024f, 0.078f, 0.19f, 0.94f));
+            card.rectTransform.Place(0, 1, 0, 0, 104, 40);
+            UIB.Group(card.gameObject).blocksRaycasts = false;
+            var edge = new Color(0.35f, 0.67f, 1f);
+            UIB.Solid("EdgeL", card.transform, edge).rectTransform.Place(0, 1, 0, 0, 1, 40);
+            UIB.Solid("EdgeR", card.transform, edge).rectTransform.Place(1, 1, 0, 0, 1, 40);
+            UIB.Solid("EdgeB", card.transform, edge).rectTransform.Place(0, 0, 0, 0, 104, 1);
+            var header = UIB.Solid("Header", card.transform, new Color(0.12f, 0.31f, 0.63f));
+            header.rectTransform.Place(0, 1, 0, 0, 104, 11);
+            var sys = UIB.Small10("System", header.transform, "SYSTEM", TextAlignmentOptions.Left, new Color(0.8f, 0.9f, 1f));
+            sys.rectTransform.Place(0, 1, 4, 0, 50, 11);
+            var kind = UIB.Small10("Kind", header.transform, "상태창", TextAlignmentOptions.Right, UIB.Accent);
+            kind.rectTransform.Place(1, 1, -4, 0, 60, 11);
+            var main = UIB.Body12("Main", card.transform, "게이트 억제 완료", TextAlignmentOptions.Center, Color.white);
+            main.rectTransform.Place(0.5f, 1, 0, -13, 100, 13);
+            main.textWrappingMode = TextWrappingModes.NoWrap;
+            var sub = UIB.Small10("Sub", card.transform, "보스 노드 해금", TextAlignmentOptions.Center, new Color(0.6f, 0.86f, 1f));
+            sub.rectTransform.Place(0.5f, 1, 0, -27, 100, 11);
+            sub.textWrappingMode = TextWrappingModes.NoWrap;
+            view.cardTemplate = card.rectTransform;
+            return view;
+        }
+
         static SkillSlotView SkillSlot(Transform parent, SkillSlot slot, float x)
         {
             var frame = UIB.Panel("Skill_" + slot, parent, "Panels/Blue/Panel");
@@ -396,11 +748,16 @@ namespace OZ.UI.EditorTools
             var icon = UIB.Img("Icon", frame.transform, null);
             icon.rectTransform.Place(0.5f, 0.5f, 0, 0, 32, 32);
             view.icon = icon;
+            // 아이콘 없는 기술은 첫 글자 — 쿨타임 원형·숫자보다 아래에 그려지게 먼저 생성
+            var letter = UIB.Title15("Letter", frame.transform, "", TextAlignmentOptions.Center, Color.white);
+            letter.rectTransform.Place(0.5f, 0.5f, 0, 0, 32, 32);
+            view.iconLetter = letter;
             var lockImg = UIB.Solid("Locked", frame.transform, new Color(0, 0, 0, 0.55f));
             lockImg.rectTransform.Place(0.5f, 0.5f, 0, 0, 32, 32);
             view.lockOverlay = lockImg.gameObject;
-            view.cooldown = Radial(frame.transform, icon.rectTransform, frame, 32);
+            view.cooldown = Radial(frame.transform, icon.rectTransform, frame, 32, true, icon);
             view.cooldown.label.fontSize = 12; view.cooldown.label.font = UIB.Body;
+            view.cooldown.completeSound = UISound.SkillReady;
             var key = UIB.Body12("Key", frame.transform, slot.ToString(), TextAlignmentOptions.Center, UIB.Accent);
             key.rectTransform.Place(0.5f, 1, 0, 13, 36, 12);
             view.keyLabel = key;
@@ -409,6 +766,38 @@ namespace OZ.UI.EditorTools
             view.rankText = rank;
             view.shakeTarget = frame.rectTransform;
             view.tintTarget = frame;
+            return view;
+        }
+
+        // v1.4 평타(마우스 왼쪽) 무기 칸: 맨손·검·스태프 아이콘 + 피해 유형 색 + 콤보 점 3개
+        static WeaponSlotView WeaponSlot(Transform parent, float x)
+        {
+            var frame = UIB.Panel("Weapon_Basic", parent, "Panels/Blue/Panel");
+            frame.raycastTarget = false;
+            frame.rectTransform.Place(0, 0, x, 20, 36, 36);
+            var view = frame.gameObject.AddComponent<WeaponSlotView>();
+            view.frame = frame;
+            var icon = UIB.Img("Icon", frame.transform, null);
+            icon.rectTransform.Place(0.5f, 0.5f, 0, 0, 32, 32);
+            view.icon = icon;
+            var letter = UIB.Title15("Letter", frame.transform, "", TextAlignmentOptions.Center, Color.white);
+            letter.rectTransform.Place(0.5f, 0.5f, 0, 0, 32, 32);
+            view.letter = letter;
+            var key = UIB.Body12("Key", frame.transform, "평타", TextAlignmentOptions.Center, UIB.Accent);
+            key.rectTransform.Place(0.5f, 1, 0, 13, 36, 12);
+            view.keyLabel = key;
+            view.comboPips = new Image[3];
+            for (int i = 0; i < 3; i++)
+            {
+                var pip = UIB.Solid("ComboPip" + i, frame.transform, view.pipOff);
+                pip.raycastTarget = false;
+                pip.rectTransform.Place(0.5f, 0, (i - 1) * 9f, -5, 6, 3);
+                view.comboPips[i] = pip;
+            }
+            // v1.5 무기 전용 아이콘 (Resources/OZUI — 실행 중 만든 칸도 같은 그림을 씀)
+            view.fistIcon = AssetDatabase.LoadAssetAtPath<Sprite>(OZPaths.UI + "/Resources/OZUI/Weapon_Fist.png");
+            view.swordIcon = AssetDatabase.LoadAssetAtPath<Sprite>(OZPaths.UI + "/Resources/OZUI/Weapon_Sword.png");
+            view.staffIcon = AssetDatabase.LoadAssetAtPath<Sprite>(OZPaths.UI + "/Resources/OZUI/Weapon_Staff.png");
             return view;
         }
 
@@ -426,10 +815,14 @@ namespace OZ.UI.EditorTools
             var icon = UIB.Img("Icon", frame.transform, null);
             icon.rectTransform.Place(0.5f, 0.5f, 0, 0, 32, 32);
             view.icon = icon;
+            // v0.7 아이템 쿨타임 (IItemCooldownSource 구현 시) — 수량 글자보다 아래에 그려지게 먼저 생성
+            view.cooldown = Radial(frame.transform, icon.rectTransform, frame, 32, true, icon);
+            view.cooldown.label.fontSize = 12; view.cooldown.label.font = UIB.Body;
+            view.cooldown.completeSound = UISound.SkillReady;
             var countSh = UIB.Small10("CountShadow", frame.transform, "", TextAlignmentOptions.BottomRight, new Color(0, 0, 0, 0.9f));
-            countSh.rectTransform.Place(1, 0, -2, 1, 30, 10);
+            countSh.rectTransform.Place(1, 0, -3, 3, 30, 10); // v1.5 테두리에 걸리지 않게 1px 위로
             var count = UIB.Small10("Count", frame.transform, "0", TextAlignmentOptions.BottomRight, Color.white);
-            count.rectTransform.Place(1, 0, -3, 2, 30, 10);
+            count.rectTransform.Place(1, 0, -4, 4, 30, 10);
             view.countText = count;
             view.countShadow = countSh;
             var key = UIB.Body12("Key", frame.transform, (index + 1).ToString(), TextAlignmentOptions.Center, UIB.Accent);
@@ -492,7 +885,7 @@ namespace OZ.UI.EditorTools
             bt.rectTransform.Place(0.5f, 0, 0, -14, 280, 12);
             boss.bannerTitle = bt;
 
-            var barRoot = UIB.Rect("BossBar", rt).Place(0.5f, 1, 0, -88, 260, 22);
+            var barRoot = UIB.Rect("BossBar", rt).Place(0.5f, 1, 0, -10, 260, 22); // v0.6: 상단 가운데가 비어 맨 위로
             boss.barRoot = barRoot;
             boss.barGroup = UIB.Group(barRoot.gameObject);
             boss.barGroup.alpha = 0f;
@@ -514,7 +907,7 @@ namespace OZ.UI.EditorTools
 
         static void BuildToast(Transform layer)
         {
-            var rt = UIB.Rect("Toasts", layer).Place(1, 0, -8, 48, 200, 120);
+            var rt = UIB.Rect("Toasts", layer).Place(1, 0, -8, 104, 200, 120); // v0.7: 우하단 아이템 칸·버프 줄 위
             var vl = rt.gameObject.AddComponent<VerticalLayoutGroup>();
             vl.childAlignment = TextAnchor.LowerRight;
             vl.spacing = 2;
@@ -522,6 +915,7 @@ namespace OZ.UI.EditorTools
             vl.childForceExpandWidth = false;
             vl.childForceExpandHeight = false;
             var toast = rt.gameObject.AddComponent<ToastView>();
+            toast.systemAlarm = _systemAlarm;
 
             var item = UIB.Panel("ToastTemplate", rt, "Panels/Blue/Panel");
             item.raycastTarget = false;
@@ -543,7 +937,7 @@ namespace OZ.UI.EditorTools
             var w = Window<TitleScreen>("Title", layer, ScreenId.Title, UILayer.Fullscreen, false, true, false, WindowTransition.Fade, FullBg);
             var t = UIB.Text("Logo", w.transform, "PROJECT M", UIB.Title, 30, TextAlignmentOptions.Center, UIB.Accent);
             t.rectTransform.Place(0.5f, 0.5f, 0, 80, 400, 40);
-            var sub = UIB.Body12("Sub", w.transform, "게이트 헌터 · UI 샌드박스", TextAlignmentOptions.Center, UIB.Dim);
+            var sub = UIB.Body12("Sub", w.transform, "게이트 헌터", TextAlignmentOptions.Center, UIB.Dim);
             sub.rectTransform.Place(0.5f, 0.5f, 0, 50, 400, 14);
             w.newGameButton = MenuButton(w.transform, "새 게임", 0);
             w.continueButton = MenuButton(w.transform, "이어하기", -26);
@@ -874,6 +1268,634 @@ namespace OZ.UI.EditorTools
             w.cursorIcon = cursor;
         }
 
+        // ───────────────────────────── 상점 (v1.0 · 시안 B: 카드 4장 + 내 가방 줄) ─────────────────────────────
+        // 위: 제목 · 상인 한마디 · 포인트  /  가운데: 판매 카드 4장 (←/→ 고르기, 카드 아래 버튼 = 1개 구매)
+        // 아래: 내 가방 줄 = HUD 1~4 칸과 같은 ItemBarView (산 만큼 바로 늘고 튐) + 결과 문구
+        static void BuildShop(Transform layer)
+        {
+            var w = Window<ShopWindow>("Shop", layer, ScreenId.Shop, UILayer.Screen, true, dim: DimColor);
+            w.horizontalList = true;
+            const float PanelW = 520f, PanelH = 284f, Pad = 13f;
+            const float CardW = 118f, CardH = 158f, CardGap = 7f;
+            var c = Content(w, PanelW, PanelH);
+            float innerW = PanelW - Pad * 2;
+
+            // ── 머리 ──
+            var title = UIB.Title15("Title", c, "상점", TextAlignmentOptions.Left, UIB.Accent);
+            title.rectTransform.Place(0, 1, Pad, -8, 90, 18);
+            w.titleText = title;
+            var greet = UIB.Small10("Greeting", c, "", TextAlignmentOptions.Left, UIB.Dim);
+            greet.rectTransform.Place(0, 1, Pad + 92, -12, 250, 11);
+            greet.textWrappingMode = TextWrappingModes.NoWrap;
+            greet.overflowMode = TextOverflowModes.Ellipsis;
+            w.greetingText = greet;
+            var cur = UIB.Body12("Currency", c, "0 포인트", TextAlignmentOptions.Right, UIB.Accent);
+            cur.rectTransform.Place(1, 1, -Pad, -10, 140, 14);
+            w.currencyText = cur;
+            w.currencyPunch = cur.rectTransform;
+            var line = UIB.Solid("TitleLine", c, new Color(0.25f, 0.75f, 1f, 0.45f));
+            line.rectTransform.Place(0, 1, Pad, -30, innerW, 1);
+
+            // ── 판매 카드 ──
+            var listRt = UIB.Rect("Cards", c).Place(0, 1, Pad, -36, innerW, CardH);
+            var grid = listRt.gameObject.AddComponent<GridLayoutGroup>();
+            grid.cellSize = new Vector2(CardW, CardH);
+            grid.spacing = new Vector2(CardGap, 0);
+            grid.constraint = GridLayoutGroup.Constraint.FixedRowCount;
+            grid.constraintCount = 1;
+            grid.childAlignment = TextAnchor.UpperCenter;
+            w.list = listRt;
+
+            var view = ShopCard(listRt, CardW, CardH);
+            w.entryTemplate = view;
+
+            var empty = UIB.Small10("Empty", c, "판매 목록이 비어 있습니다 (ShopData)", TextAlignmentOptions.Center, UIB.Dim);
+            empty.rectTransform.Place(0.5f, 1, 0, -100, innerW, 24);
+            w.emptyText = empty;
+
+            // ── 내 가방 줄 (1~4) ──
+            const float BagH = 44f;
+            var bag = UIB.Solid("Bag", c, new Color(0.01f, 0.02f, 0.06f, 0.75f));
+            bag.rectTransform.Place(0, 0, Pad, 22, innerW, BagH);
+            var bagBar = BagRow(bag.transform);
+            w.bagBar = bagBar;
+            var msg = UIB.Small10("Message", bag.transform, "", TextAlignmentOptions.Right);
+            msg.rectTransform.Place(1, 0.5f, -10, 0, 200, 11);
+            w.messageText = msg;
+
+            var hint = UIB.Small10("Hint", c, "[←→] 고르기   [Enter]/구매 버튼 1개 구매   [ESC] 닫기   · 가방 = 화면 아래 1~4 칸", TextAlignmentOptions.Left, UIB.Dim);
+            hint.rectTransform.Place(0, 0, Pad, 7, innerW, 11);
+        }
+
+        /// <summary>판매 카드 한 장 (NPC 상점 · 상태창 아이템 탭 공용). 비활성 템플릿으로 쓴다</summary>
+        static ShopEntryView ShopCard(RectTransform listRt, float CardW, float CardH)
+        {
+            var card = UIB.Img("CardTemplate", listRt, UIB.Px("Panels/Blue/GridPanel") ?? UIB.Px("Panels/Blue/GridPanelIndent") ?? UIB.Fallback, null, true);
+            card.type = Image.Type.Sliced;
+            var view = card.gameObject.AddComponent<ShopEntryView>();
+            view.background = card;
+            var cardBtn = card.gameObject.AddComponent<Button>();
+            cardBtn.targetGraphic = card;
+            cardBtn.transition = Selectable.Transition.None; // 선택 표시는 SelectedMark 테두리로만
+            var mark = UIB.Img("SelectedMark", card.transform, UIB.Px("Grid/Blue/SelectorThin_Focus") ?? UIB.Px("Grid/Blue/SelectorA") ?? UIB.White);
+            mark.rectTransform.Stretch(-2, -2, -2, -2);
+            mark.enabled = false;
+            view.selectedMark = mark;
+            var key = UIB.Small10("Key", card.transform, "", TextAlignmentOptions.TopLeft, UIB.Accent);
+            key.rectTransform.Place(0, 1, 5, -3, 12, 10);
+            view.keyText = key;
+            var acc = UIB.Solid("Accent", card.transform, Color.white);
+            acc.rectTransform.Place(0.5f, 1, 0, -5, CardW - 12, 2);
+            view.accent = acc;
+            var icon = UIB.Img("Icon", card.transform, null);
+            icon.rectTransform.Place(0.5f, 1, 0, -11, 48, 48); // 16px 아이콘 3배
+            icon.preserveAspect = true;
+            view.icon = icon;
+            var name = UIB.Body12("Name", card.transform, "", TextAlignmentOptions.Center);
+            name.rectTransform.Place(0.5f, 1, 0, -62, CardW - 6, 14);
+            view.nameText = name;
+            var eff = UIB.Small10("Effect", card.transform, "", TextAlignmentOptions.Top, new Color(0.6f, 1f, 0.7f));
+            eff.rectTransform.Place(0.5f, 1, 0, -79, CardW - 10, 24);
+            view.effectText = eff;
+            const int Pips = 5; const float Pip = 7f, PipGap = 3f;
+            float pipsW = Pips * Pip + (Pips - 1) * PipGap;
+            view.pips = new Image[Pips];
+            for (int k = 0; k < Pips; k++)
+            {
+                var pipBack = UIB.Solid("PipBack_" + (k + 1), card.transform, new Color(0f, 0f, 0f, 0.55f));
+                pipBack.rectTransform.Place(0.5f, 1, -pipsW * 0.5f + Pip * 0.5f + k * (Pip + PipGap), -107, Pip + 2, Pip + 2);
+                var pip = UIB.Solid("Pip", pipBack.transform, Color.white);
+                pip.rectTransform.Stretch(1, 1, 1, 1);
+                view.pips[k] = pip;
+            }
+            var owned = UIB.Small10("Owned", card.transform, "", TextAlignmentOptions.Center);
+            owned.rectTransform.Place(0.5f, 1, 0, -105, CardW - 10, 11);
+            view.ownedText = owned; // 보유 상한이 없을 때만 글자로
+            var buy = UIB.Button("Buy", card.transform, "", out var buyLabel);
+            ((RectTransform)buy.transform).Place(0.5f, 0, 0, 6, CardW - 12, 22);
+            view.buyButton = buy;
+            view.buyLabel = buyLabel;
+            // GridPanel(밝은 하늘색) 위에 곱해 어둡게 → 파란 이름·회색 글씨도 읽히게
+            view.normalColor = CardNormal;
+            view.selectedColor = CardSelected;
+            return view;
+        }
+
+        /// <summary>'내 가방' 1~4 칸 줄 (어두운 띠 안에 넣는다). HUD 아이템 칸과 같은 ItemBarView</summary>
+        static ItemBarView BagRow(Transform bagParent)
+        {
+            const float Slot = 36f, SlotGap = 5f;
+            var bagLabel = UIB.Body12("Label", bagParent, "내 가방", TextAlignmentOptions.Left, UIB.Accent);
+            bagLabel.rectTransform.Place(0, 0.5f, 8, 0, 50, 14);
+            var bagRow = UIB.Rect("Slots", bagParent).Place(0, 0.5f, 60, 0, 4 * Slot + 3 * SlotGap, Slot);
+            var bagBar = bagRow.gameObject.AddComponent<ItemBarView>();
+            bagBar.slots = new ItemSlotView[4];
+            for (int i = 0; i < 4; i++)
+            {
+                var frame = UIB.Panel("Item_" + (i + 1), bagRow, "Panels/Blue/Panel");
+                frame.raycastTarget = false;
+                frame.rectTransform.Place(0, 0.5f, i * (Slot + SlotGap), 0, Slot, Slot);
+                var sv = frame.gameObject.AddComponent<ItemSlotView>();
+                sv.slotIndex = i;
+                var sIcon = UIB.Img("Icon", frame.transform, null);
+                sIcon.rectTransform.Place(0.5f, 0.5f, 0, 0, 32, 32);
+                sv.icon = sIcon;
+                var sKey = UIB.Small10("Key", frame.transform, (i + 1).ToString(), TextAlignmentOptions.TopLeft, UIB.Accent);
+                sKey.rectTransform.Place(0, 1, 3, -1, 12, 10);
+                sv.keyLabel = sKey;
+                var sCountSh = UIB.Small10("CountShadow", frame.transform, "", TextAlignmentOptions.BottomRight, new Color(0, 0, 0, 0.9f));
+                sCountSh.rectTransform.Place(1, 0, -2, 1, 30, 10);
+                var sCount = UIB.Small10("Count", frame.transform, "0", TextAlignmentOptions.BottomRight, Color.white);
+                sCount.rectTransform.Place(1, 0, -3, 2, 30, 10);
+                sv.countText = sCount;
+                sv.countShadow = sCountSh;
+                sv.punchTarget = frame.rectTransform;
+                bagBar.slots[i] = sv;
+            }
+            return bagBar;
+        }
+
+        // ───────────────────────────── 상태창 (v1.1 · 4탭) ─────────────────────────────
+        // [상태창] [1 캐릭터][2 퀘스트][3 상점][4 지도]          아이템 800P  성장 1,000P
+        // ┌ 탭 내용 ─────────────────────────────────────────────┐
+        // └─────────────────────────────────────────────────────┘
+        //            결과 문구                    [1~4] 탭 · 탭별 조작 · [Tab]/[ESC] 닫기
+        const float StW = 600f, StH = 330f, StPad = 12f;
+        // 카드 바탕 (GridPanel 스프라이트에 곱하는 색) — 화면 점검: 원색 하늘색은 파란 글씨가 묻힘
+        static readonly Color CardNormal = new Color(0.2f, 0.26f, 0.4f, 1f);
+        static readonly Color CardSelected = new Color(0.36f, 0.48f, 0.7f, 1f);
+        static readonly float StInner = StW - StPad * 2; // 576
+
+        static void BuildStatus(Transform layer)
+        {
+            var w = Window<StatusWindow>("Status", layer, ScreenId.Status, UILayer.Screen, true, dim: DimColor);
+            var c = Content(w, StW, StH);
+            var title = UIB.Title15("Title", c, "상태창", TextAlignmentOptions.Left, UIB.Accent);
+            title.rectTransform.Place(0, 1, StPad, -9, 70, 18);
+
+            // v1.1: 캐릭터(스탯+스킬) · 퀘스트 · 상점(아이템) · 지도
+            string[] tabNames = { "캐릭터", "퀘스트", "상점", "지도" };
+            int tabCount = tabNames.Length;
+            w.tabActive = UIB.Px("Panels/Blue/TabTop");
+            w.tabInactive = UIB.Px("Panels/Blue/TabInactiveTop");
+            w.tabButtons = new Button[tabCount]; w.tabMarks = new Image[tabCount]; w.tabLabels = new TMP_Text[tabCount];
+            for (int i = 0; i < tabCount; i++)
+            {
+                var tab = UIB.Img("Tab_" + tabNames[i], c, w.tabActive ?? UIB.Fallback, null, true);
+                tab.rectTransform.Place(0, 1, 84 + i * 66, -12, 62, 18);
+                var tb = tab.gameObject.AddComponent<Button>();
+                tb.targetGraphic = tab;
+                var nav = tb.navigation; nav.mode = Navigation.Mode.None; tb.navigation = nav; // 탭은 숫자키·클릭으로만
+                var tl = UIB.Small10("Label", tab.transform, $"{i + 1} {tabNames[i]}", TextAlignmentOptions.Center);
+                tl.rectTransform.Stretch(0, 0, 1, 0);
+                w.tabButtons[i] = tb; w.tabMarks[i] = tab; w.tabLabels[i] = tl;
+            }
+            // 재화 2종: 지금 탭이 쓰는 쪽이 오른쪽(크게), 다른 쪽이 왼쪽(작게) — StatusWindow가 자리를 바꾼다
+            var pts = UIB.Body12("GrowthPoints", c, "성장 0P", TextAlignmentOptions.Right, UIB.Accent);
+            pts.rectTransform.Place(1, 1, -StPad, -13, 110, 14);
+            w.pointsText = pts;
+            w.pointsPunch = pts.rectTransform;
+            var ipts = UIB.Small10("ItemPoints", c, "아이템 0P", TextAlignmentOptions.Right, UIB.Dim);
+            ipts.rectTransform.Place(1, 1, -StPad - 112, -13, 96, 14);
+            w.itemPointsText = ipts;
+            var line = UIB.Solid("TitleLine", c, new Color(0.25f, 0.75f, 1f, 0.45f));
+            line.rectTransform.Place(0, 1, StPad, -32, StInner, 1);
+
+            var area = UIB.Rect("Pages", c).Place(0, 1, StPad, -38, StInner, 252);
+            w.pages = new StatusPage[tabCount];
+            w.pages[(int)StatusTab.Character] = BuildStatusCharacter(area);
+            w.pages[(int)StatusTab.Quests] = BuildStatusQuests(area);
+            w.pages[(int)StatusTab.Shop] = BuildStatusItemShop(area);
+            w.pages[(int)StatusTab.Map] = BuildStatusMap(area);
+
+            var msg = UIB.Small10("Message", c, "", TextAlignmentOptions.Center);
+            msg.rectTransform.Place(0.5f, 0, 0, 22, StInner, 11);
+            w.messageText = msg;
+            var hint = UIB.Small10("Hint", c, "", TextAlignmentOptions.Left, UIB.Dim);
+            hint.rectTransform.Place(0, 0, StPad, 7, StInner, 11);
+            hint.textWrappingMode = TextWrappingModes.NoWrap;
+            w.hintText = hint;
+        }
+
+        // ── 캐릭터 탭 ──
+        // 계열 [물리][마법]  설명
+        // 스탯 4줄 (+)   │ 물리 기술 (+)  │ 마법 기술 (+)
+        //                │ [Q] [E] [R] 장착
+        const float GRowH = 46f, GRowGap = 4f, MaxPips = 8;
+
+        /// <summary>
+        /// 한 줄 카드 (아이콘 없음): 1줄 제목 · 오른쪽 단계 글자(2/5) / 2줄 단계 칸 / 3줄 설명 · 오른쪽 아래 [+] 버튼.
+        /// 단계 칸은 MaxPips개까지 — 더 많으면 GrowthCardView가 칸을 숨기고 글자만 보인다 (단계 수는 데이터로 늘림)
+        /// </summary>
+        static GrowthCardView GrowthRow(Transform parent, string name, Vector2 size, int pipCount, float actionW = 58f)
+        {
+            var card = UIB.Img(name, parent, UIB.Px("Panels/Blue/GridPanel") ?? UIB.Px("Panels/Blue/GridPanelIndent") ?? UIB.Fallback, null, true);
+            card.type = Image.Type.Sliced;
+            card.rectTransform.sizeDelta = size;
+            var v = card.gameObject.AddComponent<GrowthCardView>();
+            v.background = card;
+            v.normalColor = CardNormal;
+            v.selectedColor = CardSelected;
+            v.group = card.gameObject.AddComponent<CanvasGroup>();
+            var btn = card.gameObject.AddComponent<Button>();
+            btn.targetGraphic = card;
+            btn.transition = Selectable.Transition.None;
+            var mark = UIB.Img("SelectedMark", card.transform, UIB.Px("Grid/Blue/SelectorThin_Focus") ?? UIB.Px("Grid/Blue/SelectorA") ?? UIB.White);
+            mark.rectTransform.Stretch(-2, -2, -2, -2);
+            mark.enabled = false;
+            v.selectedMark = mark;
+            var acc = UIB.Solid("Accent", card.transform, Color.white);
+            acc.rectTransform.Place(0, 0.5f, 2, 0, 2, size.y - 8);
+            v.accent = acc;
+
+            var t = UIB.Body12("Title", card.transform, "", TextAlignmentOptions.Left);
+            t.rectTransform.Place(0, 1, 7, -3, size.x - 50, 14);
+            t.textWrappingMode = TextWrappingModes.NoWrap; t.overflowMode = TextOverflowModes.Ellipsis;
+            v.titleText = t;
+            var pt = UIB.Small10("Rank", card.transform, "", TextAlignmentOptions.Right, UIB.Dim);
+            pt.rectTransform.Place(1, 1, -6, -4, 40, 11);
+            v.pipText = pt;
+            v.pips = new Image[pipCount];
+            for (int k = 0; k < pipCount; k++)
+            {
+                var back = UIB.Solid("PipBack_" + (k + 1), card.transform, new Color(0f, 0f, 0f, 0.55f));
+                back.rectTransform.Place(0, 1, 7 + k * 10, -19, 8, 7);
+                var pip = UIB.Solid("Pip", back.transform, Color.white);
+                pip.rectTransform.Stretch(1, 1, 1, 1);
+                v.pips[k] = pip;
+            }
+            var sub = UIB.Small10("Sub", card.transform, "", TextAlignmentOptions.Left, UIB.Dim);
+            sub.rectTransform.Place(0, 1, 7, -30, size.x - actionW - 14, 11);
+            sub.textWrappingMode = TextWrappingModes.NoWrap; sub.overflowMode = TextOverflowModes.Ellipsis;
+            v.subText = sub;
+            var act = UIB.Button("Action", card.transform, "", out var actLabel);
+            ((RectTransform)act.transform).Place(1, 0, -4, 4, actionW, 18);
+            v.actionButton = act;
+            v.actionLabel = actLabel;
+            return v;
+        }
+
+        static StatusPage BuildStatusCharacter(Transform area)
+        {
+            var p = StatusPageRoot<StatusCharacterPage>(area, "Page_Character");
+            // 계열
+            var lab = UIB.Small10("PathLabel", p.transform, "계열", TextAlignmentOptions.Left, UIB.Accent);
+            lab.rectTransform.Place(0, 1, 0, -3, 28, 11);
+            Button PathButton(string n, string text, float x, out Image mark)
+            {
+                var b = UIB.Button(n, p.transform, text);
+                ((RectTransform)b.transform).Place(0, 1, x, 0, 56, 17);
+                mark = UIB.Img("Mark", b.transform, UIB.Px("Grid/Blue/SelectorThin_Focus") ?? UIB.White);
+                mark.rectTransform.Stretch(-2, -2, -2, -2);
+                mark.enabled = false;
+                return b;
+            }
+            p.physicalButton = PathButton("Path_Physical", "물리", 28, out p.physicalMark);
+            p.magicButton = PathButton("Path_Magic", "마법", 90, out p.magicMark);
+            var pt = UIB.Small10("PathText", p.transform, "", TextAlignmentOptions.Left, UIB.Dim);
+            pt.rectTransform.Place(0, 1, 154, -3, StInner - 154, 11);
+            pt.textWrappingMode = TextWrappingModes.NoWrap; pt.overflowMode = TextOverflowModes.Ellipsis;
+            p.pathText = pt;
+
+            // 스탯 4줄
+            const float StatW = 186f, ColW = 189f, Col1X = 193f, Col2X = 387f, ListY = -36f;
+            var sh = UIB.Small10("StatsHeader", p.transform, "스탯  [+] 투자", TextAlignmentOptions.Left, UIB.Dim);
+            sh.rectTransform.Place(0, 1, 0, -22, StatW, 11);
+            p.statRows = new GrowthCardView[4];
+            for (int i = 0; i < 4; i++)
+            {
+                var row = GrowthRow(p.transform, "Stat_" + (StatKind)i, new Vector2(StatW, GRowH), (int)MaxPips);
+                ((RectTransform)row.transform).Place(0, 1, 0, ListY - i * (GRowH + GRowGap), StatW, GRowH);
+                p.statRows[i] = row;
+            }
+
+            // 물리 · 마법 기술 열
+            RectTransform SkillCol(string n, string header, float x, Color color, out TextMeshProUGUI head)
+            {
+                head = UIB.Small10(n + "Header", p.transform, header, TextAlignmentOptions.Left, color);
+                head.rectTransform.Place(0, 1, x, -22, ColW, 11);
+                var list = UIB.Rect(n, p.transform).Place(0, 1, x, ListY, ColW, 3 * GRowH + 2 * GRowGap);
+                var vlg = list.gameObject.AddComponent<VerticalLayoutGroup>();
+                vlg.spacing = GRowGap;
+                vlg.childControlWidth = true; vlg.childForceExpandWidth = true;
+                vlg.childControlHeight = false; vlg.childForceExpandHeight = false;
+                return list;
+            }
+            p.physicalList = SkillCol("PhysicalSkills", "물리 기술  [+] 단계마다 기능 추가", Col1X, new Color(1f, 0.62f, 0.3f), out var ph);
+            p.physicalHeader = ph;
+            p.magicList = SkillCol("MagicSkills", "마법 기술  [+] 단계마다 기능 추가", Col2X, new Color(0.55f, 0.72f, 1f), out var mh);
+            p.magicHeader = mh;
+            p.skillTemplate = GrowthRow(p.physicalList, "SkillTemplate", new Vector2(ColW, GRowH), (int)MaxPips);
+
+            // Q/E/R 장착
+            float slotY = ListY - 3 * (GRowH + GRowGap) - 4;
+            var cap = UIB.Small10("LoadoutHeader", p.transform, "장착 — 기술 고르고 Q / E / R · X 빼기", TextAlignmentOptions.Left, UIB.Dim);
+            cap.rectTransform.Place(0, 1, Col1X, slotY, 2 * ColW + 5, 11);
+            float slotW = (2 * ColW + 5 - 2 * 4) / 3f;
+            p.slotCards = new GrowthCardView[3];
+            for (int i = 0; i < 3; i++)
+            {
+                var sc = GrowthRow(p.transform, "Slot_" + (SkillSlot)i, new Vector2(slotW, 40), 0, 34f);
+                ((RectTransform)sc.transform).Place(0, 1, Col1X + i * (slotW + 4), slotY - 14, slotW, 40);
+                ((RectTransform)sc.subText.transform).Place(0, 1, 7, -22, slotW - 46, 11);
+                p.slotCards[i] = sc;
+            }
+            p.emptyText = StatusEmpty(p.transform, "기술 소스가 연결되지 않았습니다 (ISkillLoadoutSource)", -100);
+            return p;
+        }
+
+        // ── 상점 탭 (아이템) ──
+        // 판매 카드 3열              │ 내 아이템 (가진 것 한눈에)
+        //                            │ 고른 아이템 설명 · 구매하면 n개
+        static StatusPage BuildStatusItemShop(Transform area)
+        {
+            var p = StatusPageRoot<StatusItemPage>(area, "Page_Shop");
+            const float CardW = 116f, CardH = 64f, Gap = 8f, LeftW = 3 * CardW + 2 * Gap, PanelX = LeftW + 8f, PanelW = 576f - (LeftW + 8f);
+            var sec = UIB.Small10("Section", p.transform, "판매 — 아이템 포인트로 구매 · 장비는 1회 구매", TextAlignmentOptions.Left, UIB.Dim);
+            sec.rectTransform.Place(0, 1, 0, -2, LeftW, 11);
+            var listRt = UIB.Rect("Cards", p.transform).Place(0, 1, 0, -16, LeftW, 3 * CardH + 2 * 6);
+            var grid = listRt.gameObject.AddComponent<GridLayoutGroup>();
+            grid.cellSize = new Vector2(CardW, CardH);
+            grid.spacing = new Vector2(Gap, 6);
+            grid.constraint = GridLayoutGroup.Constraint.FixedColumnCount;
+            grid.constraintCount = 3;
+            grid.childAlignment = TextAnchor.UpperLeft;
+            p.list = listRt;
+            p.columns = 3;
+            p.entryTemplate = ShopCardCompact(listRt, CardW, CardH);
+            p.emptyText = StatusEmpty(p.transform, "", -90);
+
+            // 내 아이템
+            var panel = UIB.Panel("Owned", p.transform, "Panels/Blue/Panel");
+            panel.rectTransform.Place(0, 1, PanelX, 0, PanelW, 250);
+            var oh = UIB.Body12("Title", panel.transform, "내 아이템", TextAlignmentOptions.Left, UIB.Accent);
+            oh.rectTransform.Place(0, 1, 8, -5, 90, 14);
+            var os = UIB.Small10("Sub", panel.transform, "최대 5개 · 장비 1회", TextAlignmentOptions.Right, UIB.Dim);
+            os.rectTransform.Place(1, 1, -8, -7, 110, 11);
+            os.textWrappingMode = TextWrappingModes.NoWrap;
+            var ol = UIB.Rect("List", panel.transform).Place(0, 1, 6, -24, PanelW - 12, 140);
+            var vlg = ol.gameObject.AddComponent<VerticalLayoutGroup>();
+            vlg.spacing = 3;
+            vlg.childControlWidth = true; vlg.childForceExpandWidth = true;
+            vlg.childControlHeight = false; vlg.childForceExpandHeight = false;
+            p.ownedList = ol;
+            p.ownedTemplate = OwnedRow(ol, PanelW - 12);
+
+            var line = UIB.Solid("Line", panel.transform, new Color(0.25f, 0.75f, 1f, 0.35f));
+            line.rectTransform.Place(0, 1, 8, -168, PanelW - 16, 1);
+            var dn = UIB.Body12("DetailName", panel.transform, "", TextAlignmentOptions.Left);
+            dn.rectTransform.Place(0, 1, 8, -173, PanelW - 16, 14);
+            p.detailName = dn;
+            var dd = UIB.Small10("DetailDesc", panel.transform, "", TextAlignmentOptions.TopLeft, UIB.Dim);
+            dd.rectTransform.Place(0, 1, 8, -189, PanelW - 16, 34);
+            p.detailDesc = dd;
+            var dx = UIB.Small10("DetailNext", panel.transform, "", TextAlignmentOptions.Left, new Color(0.6f, 1f, 0.7f));
+            dx.rectTransform.Place(0, 1, 8, -228, PanelW - 16, 11);
+            p.detailNext = dx;
+            p.shop = OZSampleData.EnsureShop(); // 기본 목록 (게임에서는 GameUI.Status.SetItemShop으로 교체 가능)
+            return p;
+        }
+
+        /// <summary>상점 탭 작은 판매 카드: 아이콘 · 이름 · 효과 / 보유 칸 · [가격] 버튼</summary>
+        static ShopEntryView ShopCardCompact(RectTransform listRt, float w, float h)
+        {
+            var card = UIB.Img("CardTemplate", listRt, UIB.Px("Panels/Blue/GridPanel") ?? UIB.Px("Panels/Blue/GridPanelIndent") ?? UIB.Fallback, null, true);
+            card.type = Image.Type.Sliced;
+            var view = card.gameObject.AddComponent<ShopEntryView>();
+            view.background = card;
+            view.normalColor = CardNormal;
+            view.selectedColor = CardSelected;
+            var cardBtn = card.gameObject.AddComponent<Button>();
+            cardBtn.targetGraphic = card;
+            cardBtn.transition = Selectable.Transition.None;
+            var mark = UIB.Img("SelectedMark", card.transform, UIB.Px("Grid/Blue/SelectorThin_Focus") ?? UIB.Px("Grid/Blue/SelectorA") ?? UIB.White);
+            mark.rectTransform.Stretch(-2, -2, -2, -2);
+            mark.enabled = false;
+            view.selectedMark = mark;
+            var acc = UIB.Solid("Accent", card.transform, Color.white);
+            acc.rectTransform.Place(0.5f, 1, 0, -3, w - 10, 2);
+            view.accent = acc;
+            var well = UIB.Img("IconWell", card.transform, UIB.Px("Panels/Blue/GridPanelIndent") ?? UIB.Fallback);
+            well.type = Image.Type.Sliced;
+            well.rectTransform.Place(0, 1, 5, -8, 30, 30);
+            var icon = UIB.Img("Icon", well.transform, null);
+            icon.rectTransform.Place(0.5f, 0.5f, 0, 0, 24, 24);
+            icon.preserveAspect = true;
+            view.icon = icon;
+            var key = UIB.Small10("Key", well.transform, "", TextAlignmentOptions.TopLeft, UIB.Accent);
+            key.rectTransform.Place(0, 1, 1, 0, 10, 10);
+            view.keyText = key;
+            var name = UIB.Body12("Name", card.transform, "", TextAlignmentOptions.Left);
+            name.rectTransform.Place(0, 1, 39, -7, w - 43, 14);
+            name.textWrappingMode = TextWrappingModes.NoWrap; name.overflowMode = TextOverflowModes.Ellipsis;
+            view.nameText = name;
+            var eff = UIB.Small10("Effect", card.transform, "", TextAlignmentOptions.TopLeft, new Color(0.6f, 1f, 0.7f));
+            eff.rectTransform.Place(0, 1, 39, -22, w - 43, 20);
+            eff.overflowMode = TextOverflowModes.Ellipsis;
+            view.effectText = eff;
+            const int Pips = 5;
+            view.pips = new Image[Pips];
+            for (int k = 0; k < Pips; k++)
+            {
+                var back = UIB.Solid("PipBack_" + (k + 1), card.transform, new Color(0f, 0f, 0f, 0.55f));
+                back.rectTransform.Place(0, 0, 6 + k * 8, 8, 6, 6);
+                var pip = UIB.Solid("Pip", back.transform, Color.white);
+                pip.rectTransform.Stretch(1, 1, 1, 1);
+                view.pips[k] = pip;
+            }
+            var owned = UIB.Small10("Owned", card.transform, "", TextAlignmentOptions.Left);
+            owned.rectTransform.Place(0, 0, 6, 5, 40, 11);
+            view.ownedText = owned;
+            var buy = UIB.Button("Buy", card.transform, "", out var buyLabel);
+            ((RectTransform)buy.transform).Place(1, 0, -4, 4, 62, 17);
+            view.buyButton = buy;
+            view.buyLabel = buyLabel;
+            return view;
+        }
+
+        /// <summary>'내 아이템' 한 줄: [키] 아이콘 이름 ▮▮▯ 4/5 (장비는 보유 ✓)</summary>
+        static OwnedItemRow OwnedRow(Transform parent, float w)
+        {
+            var bg = UIB.Solid("RowTemplate", parent, new Color(0.12f, 0.16f, 0.28f, 1f));
+            bg.rectTransform.sizeDelta = new Vector2(w, 19);
+            var r = bg.gameObject.AddComponent<OwnedItemRow>();
+            r.background = bg;
+            var key = UIB.Small10("Key", bg.transform, "", TextAlignmentOptions.Center, UIB.Accent);
+            key.rectTransform.Place(0, 0.5f, 2, 0, 10, 11);
+            r.keyText = key;
+            var icon = UIB.Img("Icon", bg.transform, null);
+            icon.rectTransform.Place(0, 0.5f, 14, 0, 16, 16);
+            icon.preserveAspect = true;
+            r.icon = icon;
+            var name = UIB.Small10("Name", bg.transform, "", TextAlignmentOptions.Left);
+            name.rectTransform.Place(0, 0.5f, 33, 0, w - 33 - 84, 11);
+            name.textWrappingMode = TextWrappingModes.NoWrap; name.overflowMode = TextOverflowModes.Ellipsis;
+            r.nameText = name;
+            var back = UIB.Solid("BarBack", bg.transform, new Color(0f, 0f, 0f, 0.55f));
+            back.rectTransform.Place(1, 0.5f, -40, 0, 40, 5);
+            r.barBack = back;
+            var fill = UIB.Img("Fill", back.transform, UIB.White).Filled(Image.FillMethod.Horizontal);
+            fill.rectTransform.Stretch();
+            r.barFill = fill;
+            var cnt = UIB.Small10("Count", bg.transform, "", TextAlignmentOptions.Right);
+            cnt.rectTransform.Place(1, 0.5f, -4, 0, 34, 11);
+            r.countText = cnt;
+            return r;
+        }
+
+        static T StatusPageRoot<T>(Transform area, string name) where T : StatusPage
+        {
+            var rt = UIB.Rect(name, area).Stretch();
+            return rt.gameObject.AddComponent<T>();
+        }
+
+        static TextMeshProUGUI StatusEmpty(Transform page, string text, float y)
+        {
+            var t = UIB.Small10("Empty", page, text, TextAlignmentOptions.Center, UIB.Dim);
+            t.rectTransform.Place(0.5f, 1, 0, y, StInner, 24);
+            return t;
+        }
+
+        /// <summary>
+        /// 카드 (시안 B 모양). vertical = 지도 노드처럼 좁고 긴 카드 (글자가 아이콘 아래).
+        /// 가로 카드: [아이콘 칸] 제목 / 부제 / 상세 · 단계 칸 · 오른쪽 아래 버튼
+        /// </summary>
+        static GrowthCardView GrowthCard(Transform parent, string name, Vector2 size, int pipCount, bool vertical = false)
+        {
+            var card = UIB.Img(name, parent, UIB.Px("Panels/Blue/GridPanel") ?? UIB.Px("Panels/Blue/GridPanelIndent") ?? UIB.Fallback, null, true);
+            card.type = Image.Type.Sliced;
+            card.rectTransform.sizeDelta = size;
+            var v = card.gameObject.AddComponent<GrowthCardView>();
+            v.background = card;
+            v.normalColor = CardNormal;
+            v.selectedColor = CardSelected;
+            var btn = card.gameObject.AddComponent<Button>();
+            btn.targetGraphic = card;
+            btn.transition = Selectable.Transition.None; // 선택 표시는 SelectedMark로만
+            var mark = UIB.Img("SelectedMark", card.transform, UIB.Px("Grid/Blue/SelectorThin_Focus") ?? UIB.Px("Grid/Blue/SelectorA") ?? UIB.White);
+            mark.rectTransform.Stretch(-2, -2, -2, -2);
+            mark.enabled = false;
+            v.selectedMark = mark;
+            var acc = UIB.Solid("Accent", card.transform, Color.white);
+            acc.rectTransform.StretchH(1, -4, 2, 5, 5);
+            v.accent = acc;
+
+            float textLeft = vertical ? 6 : 52;
+            var well = UIB.Img("IconWell", card.transform, UIB.Px("Panels/Blue/GridPanelIndent") ?? UIB.Fallback);
+            well.type = Image.Type.Sliced;
+            if (vertical) well.rectTransform.Place(0, 1, 6, -9, 28, 28);
+            else well.rectTransform.Place(0, 0.5f, 6, 2, 40, 40);
+            var icon = UIB.Img("Icon", well.transform, null);
+            icon.rectTransform.Place(0.5f, 0.5f, 0, 0, vertical ? 16 : 32, vertical ? 16 : 32);
+            icon.preserveAspect = true;
+            v.icon = icon;
+            var letter = UIB.Body12("Letter", well.transform, "", TextAlignmentOptions.Center);
+            letter.rectTransform.Stretch();
+            v.iconLetter = letter;
+
+            var t = UIB.Body12("Title", card.transform, "", TextAlignmentOptions.Left);
+            if (vertical) t.rectTransform.Place(0, 1, 38, -15, size.x - 44, 14);
+            else t.rectTransform.StretchH(1, -7, 14, textLeft, 8);
+            t.textWrappingMode = TextWrappingModes.NoWrap; t.overflowMode = TextOverflowModes.Ellipsis;
+            v.titleText = t;
+            var sub = UIB.Small10("Sub", card.transform, "", TextAlignmentOptions.Left, UIB.Dim);
+            sub.rectTransform.StretchH(1, vertical ? -42 : -24, 11, textLeft, 8);
+            sub.textWrappingMode = TextWrappingModes.NoWrap; sub.overflowMode = TextOverflowModes.Ellipsis;
+            v.subText = sub;
+            var det = UIB.Small10("Detail", card.transform, "", TextAlignmentOptions.TopLeft, new Color(0.6f, 1f, 0.7f));
+            det.rectTransform.StretchH(1, vertical ? -56 : -38, vertical ? 24 : 11, textLeft, 8);
+            if (!vertical) { det.textWrappingMode = TextWrappingModes.NoWrap; det.overflowMode = TextOverflowModes.Ellipsis; }
+            v.detailText = det;
+
+            v.pips = new Image[pipCount];
+            for (int k = 0; k < pipCount; k++)
+            {
+                var back = UIB.Solid("PipBack_" + (k + 1), card.transform, new Color(0f, 0f, 0f, 0.55f));
+                back.rectTransform.Place(0, 0, textLeft + k * 11, 8, 9, 9);
+                var pip = UIB.Solid("Pip", back.transform, Color.white);
+                pip.rectTransform.Stretch(1, 1, 1, 1);
+                v.pips[k] = pip;
+            }
+
+            var act = UIB.Button("Action", card.transform, "", out var actLabel);
+            if (vertical) ((RectTransform)act.transform).Place(0.5f, 0, 0, 6, size.x - 12, 20);
+            else ((RectTransform)act.transform).Place(1, 0, -6, 5, 70, 20);
+            v.actionButton = act;
+            v.actionLabel = actLabel;
+            return v;
+        }
+
+        static GridLayoutGroup CardGrid(RectTransform rt, Vector2 cell, int cols)
+        {
+            var g = rt.gameObject.AddComponent<GridLayoutGroup>();
+            g.cellSize = cell;
+            g.spacing = new Vector2(6, 6);
+            g.constraint = GridLayoutGroup.Constraint.FixedColumnCount;
+            g.constraintCount = cols;
+            g.childAlignment = TextAnchor.UpperLeft;
+            return g;
+        }
+
+        static StatusPage BuildStatusQuests(Transform area)
+        {
+            var p = StatusPageRoot<StatusQuestPage>(area, "Page_Quests");
+            var list = UIB.Rect("List", p.transform).Place(0, 1, 0, 0, StInner, 240);
+            var vlg = list.gameObject.AddComponent<VerticalLayoutGroup>();
+            vlg.spacing = 4;
+            vlg.childControlWidth = true; vlg.childForceExpandWidth = true;
+            vlg.childControlHeight = false; vlg.childForceExpandHeight = false;
+            p.list = list;
+
+            var row = UIB.Img("RowTemplate", list, UIB.Px("Panels/Blue/GridPanelIndent") ?? UIB.Fallback);
+            row.type = Image.Type.Sliced;
+            row.rectTransform.sizeDelta = new Vector2(StInner, 30);
+            var q = row.gameObject.AddComponent<QuestEntryView>();
+            var tag = UIB.Small10("Tag", row.transform, "메인", TextAlignmentOptions.Center);
+            tag.rectTransform.Place(0, 0.5f, 6, 0, 30, 11);
+            q.tagText = tag;
+            var tt = UIB.Body12("Title", row.transform, "", TextAlignmentOptions.Left);
+            tt.rectTransform.Place(0, 1, 42, -4, 360, 14);
+            tt.richText = true;
+            q.titleText = tt;
+            var barBack = UIB.Solid("BarBack", row.transform, new Color(0f, 0f, 0f, 0.55f));
+            barBack.rectTransform.Place(0, 0, 42, 5, 360, 3);
+            var fill = UIB.Img("Fill", barBack.transform, UIB.White).Filled(Image.FillMethod.Horizontal);
+            fill.rectTransform.Stretch();
+            q.barFill = fill;
+            var prog = UIB.Small10("Progress", row.transform, "", TextAlignmentOptions.Right);
+            prog.rectTransform.Place(1, 0.5f, -84, 0, 90, 11);
+            q.progressText = prog;
+            var rew = UIB.Body12("Reward", row.transform, "", TextAlignmentOptions.Right, UIB.Accent);
+            rew.rectTransform.Place(1, 0.5f, -8, 0, 70, 14);
+            q.rewardText = rew;
+            p.rowTemplate = q;
+            p.emptyText = StatusEmpty(p.transform, "진행 중인 퀘스트가 없습니다", -60);
+            return p;
+        }
+
+        static StatusPage BuildStatusMap(Transform area)
+        {
+            var p = StatusPageRoot<StatusMapPage>(area, "Page_Map");
+            var cap = UIB.Small10("Caption", p.transform, "메인 퀘스트를 완료하면 다음 노드가 열린다 · 완료한 노드도 다시 갈 수 있다 (최초 보상은 한 번만)", TextAlignmentOptions.Left, UIB.Dim);
+            cap.rectTransform.Place(0, 1, 0, -2, StInner, 11);
+            const float NodeW = 132f, Gap = 16f;
+            var row = UIB.Rect("Nodes", p.transform).Place(0, 1, 0, -24, StInner, 116);
+            var g = row.gameObject.AddComponent<GridLayoutGroup>();
+            g.cellSize = new Vector2(NodeW, 116);
+            g.spacing = new Vector2(Gap, 0);
+            g.constraint = GridLayoutGroup.Constraint.FixedRowCount;
+            g.constraintCount = 1;
+            p.row = row;
+            for (int i = 0; i < 3; i++) // 노드 사이 화살표 (노드 4개 기준)
+            {
+                var arrow = UIB.Body12("Arrow_" + (i + 1), p.transform, "▶", TextAlignmentOptions.Center, UIB.Dim);
+                arrow.rectTransform.Place(0, 1, (i + 1) * NodeW + i * Gap, -74, Gap, 14);
+            }
+            p.nodeTemplate = GrowthCard(row, "NodeTemplate", new Vector2(NodeW, 116), 0, vertical: true);
+            p.emptyText = StatusEmpty(p.transform, "아직 확인된 지역 정보가 없다", -70);
+            return p;
+        }
+
         static MapRenderer BuildMapWindow(Transform layer, MapController ctrl)
         {
             var w = Window<MapWindow>("MapWindow", layer, ScreenId.Map, UILayer.Screen, true, dim: DimColor);
@@ -897,15 +1919,14 @@ namespace OZ.UI.EditorTools
         static void BuildPause(Transform layer)
         {
             var w = Window<PauseWindow>("Pause", layer, ScreenId.Pause, UILayer.Screen, true, dim: DimColor);
-            var c = Content(w, 160, 196);
+            var c = Content(w, 160, 170);
             var title = UIB.Title15("Title", c, "일시정지", TextAlignmentOptions.Center, UIB.Accent);
             title.rectTransform.Place(0.5f, 1, 0, -8, 140, 18);
-            w.resumeButton = MenuButton(c, "계속하기", 56);
-            w.skillButton = MenuButton(c, "스킬", 30);
-            w.inventoryButton = MenuButton(c, "인벤토리", 4);
-            w.mapButton = MenuButton(c, "지도", -22);
-            w.optionsButton = MenuButton(c, "옵션", -48);
-            w.titleButton = MenuButton(c, "타이틀로", -74);
+            w.resumeButton = MenuButton(c, "계속하기", 43);
+            w.skillButton = MenuButton(c, "스킬", 17);
+            w.mapButton = MenuButton(c, "지도", -9);
+            w.optionsButton = MenuButton(c, "옵션", -35);
+            w.titleButton = MenuButton(c, "타이틀로", -61);
             w.firstSelected = w.resumeButton;
         }
 

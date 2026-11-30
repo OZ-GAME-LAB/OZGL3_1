@@ -28,6 +28,7 @@ namespace OZ.UI
         [Header("연출 시간")]
         [SerializeField, Min(0f)] internal float fadeIn = 0.25f;
         [SerializeField, Min(0f)] internal float fadeOut = 0.45f;
+        [SerializeField] internal UISound sound = UISound.GateSealed;
 
         IGateSource _gate;
         Sequence _seq;
@@ -37,7 +38,8 @@ namespace OZ.UI
 
         public bool IsShowing => _seq != null && _seq.IsActive();
 
-        void Awake() => Cache();
+        // v1.5: 부제("1 / 2")가 띠 아래 밝은 배경 위에 떠서 안 읽히던 것 → 글자 뒤에 어두운 판
+        void Awake() { Cache(); TextPlate.Attach(subtitleText); }
 
         void Cache()
         {
@@ -73,6 +75,7 @@ namespace OZ.UI
             Cache();
             FlushPending();
             _pending = onFinished;
+            UISfx.Play(sound);
 
             if (titleText != null) titleText.text = title ?? "";
             if (subtitleText != null)

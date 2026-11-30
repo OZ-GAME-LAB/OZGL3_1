@@ -1,3 +1,4 @@
+using System.Linq;
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -21,6 +22,19 @@ namespace OZ.UI.EditorTools
     [InitializeOnLoad]
     internal static class OZUISelfTest
     {
+        /// <summary>PlayerHealth와 같은 방식(IHealthSource + HealthChanged)의 테스트용 체력</summary>
+        sealed class SelfTestHealth : IHealthSource
+        {
+            public float HP { get; private set; } = 100f;
+            public float MaxHP { get; private set; } = 100f;
+            public event Action<HealthChange> HealthChanged;
+            public void Set(float hp, float max)
+            {
+                float prev = HP; MaxHP = max; HP = Mathf.Clamp(hp, 0f, max);
+                HealthChanged?.Invoke(new HealthChange(prev, HP, MaxHP));
+            }
+        }
+
         const string Flag = "OZ_UI_SELFTEST_PENDING";
         static readonly List<string> Lines = new List<string>();
         static int _pass, _fail, _logErrors;
@@ -52,6 +66,8 @@ namespace OZ.UI.EditorTools
         static async void Run()
         {
             Lines.Clear(); _pass = _fail = _logErrors = 0;
+            bool bg = Application.runInBackground;
+            Application.runInBackground = true; // Unity 창에서 포커스가 빠져도 플레이가 멈추지 않게 (시간 재는 테스트가 많음)
             Application.logMessageReceived += OnLog;
             Log($"OZ UI Self Test — {DateTime.Now:yyyy-MM-dd HH:mm:ss}  (Unity {Application.unityVersion})");
             try
@@ -59,11 +75,13 @@ namespace OZ.UI.EditorTools
                 await Wait(1.0f);
                 await Suite("해상도 배율", Scale);
                 await Suite("체력", Health);
-                await Suite("레벨·경험치·랭크", Progression);
-                await Suite("스킬 슬롯·스킬 창", Skills);
+                await Suite("랭크 (레벨·경험치 없음 — 기획서 v0.5 4·8장)", Progression);
+                await Suite("기술 구매·Q/E/R 장착·스탯 구매 (기획데이터 4·5장)", Skills);
                 await Suite("아이템·버프", Items);
-                await Suite("인벤토리", Inventory);
-                await Suite("게이트", Gate);
+                await Suite("게이트 → 퀘스트 목록 (v0.6)", Gate);
+                await Suite("HUD 배치: 양손 분리·지도 아래 알림·보스 바 (v0.6)", HudLayout);
+                await Suite("시스템 알림 (v0.6)", SystemAlarm);
+                await Suite("UI 효과음 (v0.6)", Sounds);
                 await Suite("보스", Boss);
                 await Suite("지도", Map);
                 await Suite("대화", Dialogue);
@@ -73,7 +91,9 @@ namespace OZ.UI.EditorTools
                 await Suite("대화 반복 시 초상화 위치 고정", DialogueDrift);
                 await Suite("게임 흐름: 로딩·페이드·스테이지 띠 (v0.5)", Flow);
                 await Suite("풀에서 꺼내는 적 체력바 (v0.5)", PooledEnemyBar);
-                await Suite("팀원 연결용 Link 컴포넌트 (v0.5)", Links);
+                await Suite("UI Link 컴포넌트 (v0.5)", Links);
+                await Suite("지역 이름·저체력·화면 밖 화살표·상호작용 (v0.7)", V07);
+                await Suite("HUD 부위 숨김·각성 카드·튜토리얼 강조 (v1.3)", TutorialSuite);
             }
             catch (Exception e)
             {
@@ -90,6 +110,7 @@ namespace OZ.UI.EditorTools
                 if (_fail == 0 && _logErrors == 0) Debug.Log($"[OZ SelfTest] 전체 통과 ({_pass}) → {path}");
                 else Debug.LogError($"[OZ SelfTest] 실패 {_fail}, 콘솔 에러 {_logErrors} → {path}");
                 Time.timeScale = 1f;
+                Application.runInBackground = bg;
                 EditorApplication.isPlaying = false;
             }
         }
@@ -109,7 +130,7 @@ namespace OZ.UI.EditorTools
             Log("");
             Log("■ " + name);
             try { await body(); }
-            catch (Exception e) { Fail(name + " 예외", e.GetType().Name + ": " + e.Message); }
+            catch (Exception e) { Fail(name + " 예외", e.GetType().Name + ": " + e.Message + "\n      @ " + string.Join("\n      @ ", (e.StackTrace ?? "").Split('\n').Take(4)).Trim()); }
         }
 
         static Task Wait(float sec) => Task.Delay(Mathf.RoundToInt(sec * 1000));
@@ -158,12 +179,342 @@ namespace OZ.UI.EditorTools
             var dir = Find<SandboxDirector>();
             ClassData data = null;
             foreach (var c in dir.classes) if (c != null && c.playerClass == cls) data = c;
+            P.ResetGrowth(); // v1.3: 포인트 1000 · 스탯·기술·장착 처음 (각성 직후)
             P.SetClass(data);
             GameUI.HUD.Visible = true;
             GameUI.Dialogue.Stop();
             UIManager.Instance.CloseAll();
             Time.timeScale = 1f;
             await Wait(0.6f);
+        }
+
+        // ───────────────────────────── v1.3 HUD 부위 숨김·각성 카드·튜토리얼 강조 (기획서 v0.5 3장) ─────────────────────────────
+        static bool Contains(Rect outer, Vector2 p) => p.x >= outer.xMin - 0.5f && p.x <= outer.xMax + 0.5f && p.y >= outer.yMin - 0.5f && p.y <= outer.yMax + 0.5f;
+
+        static async Task TutorialSuite()
+        {
+            await ToCombat();
+            var hud = Hud;
+            var dir = Find<TutorialDirector>();
+            Check("튜토리얼 연결 (GameUI.Tutorial)", dir != null && ReferenceEquals(GameUI.Tutorial, dir));
+            if (dir == null || hud == null) return;
+
+            // ── HUD 부위 숨김 ──
+            var parts = new[] { HudPart.Health, HudPart.Minimap, HudPart.Items, HudPart.Quests, HudPart.Skills };
+            var before = new Dictionary<HudPart, Vector3>();
+            foreach (var p in parts) { var r = hud.PartRoot(p); Check($"부위 찾기: {p}", r != null); if (r != null) before[p] = r.position; }
+            GameUI.HUD.SetParts(HudPart.All, false, animate: false);
+            await Wait(0.1f);
+            bool allHidden = true, posKept = true;
+            foreach (var p in parts)
+            {
+                var g = hud.Gate(p);
+                if (g == null || g.alpha > 0.01f) allHidden = false;
+                var r = hud.PartRoot(p);
+                if (r != null && before.TryGetValue(p, out var pos) && (r.position - pos).sqrMagnitude > 0.01f) posKept = false;
+            }
+            Check("SetParts(All, false) → 전투 HUD 전부 숨김", allHidden);
+            Check("감싸도 HUD 배치 그대로", posKept);
+            Check("알림은 남음 (VisibleParts = Alarm)", GameUI.HUD.VisibleParts == HudPart.Alarm, GameUI.HUD.VisibleParts.ToString());
+            GameUI.Notify.System("방송", "현재 12번 지구에서 던전 브레이크가 터졌습니다.");
+            await Wait(0.4f);
+            Check("HUD 숨김 중에도 방송 알림은 뜸", hud.systemAlarm != null && hud.systemAlarm.VisibleCount > 0);
+
+            GameUI.HUD.SetParts(HudPart.Health | HudPart.Quests, true);
+            await Wait(1.2f);
+            Check("일부만 등장 (체력·퀘스트)", hud.Gate(HudPart.Health).alpha > 0.99f && hud.Gate(HudPart.Quests).alpha > 0.99f && hud.Gate(HudPart.Items).alpha < 0.01f);
+            GameUI.HUD.SetParts(HudPart.All, false, animate: false);
+
+            // ── 각성 카드 ──
+            float hold = dir.awakeningHold;
+            dir.awakeningHold = 0.4f;
+            bool awakeDone = false;
+            GameUI.Tutorial.ShowAwakening(1000, HunterRank.F, () => awakeDone = true);
+            await Wait(0.6f);
+            Check("각성 카드 등장", GameUI.Tutorial.IsAwakening && dir.CardGroup != null && dir.CardGroup.alpha > 0.9f, dir.CardGroup != null ? $"alpha {dir.CardGroup.alpha:0.00}" : "카드 없음");
+            await Wait(0.9f);
+            Eq("포인트 올라가며 표시", dir.CardPoints.text, "+1,000P");
+            await Wait(2.2f);
+            Check("끝나면 콜백 + 카드 꺼짐", awakeDone && !GameUI.Tutorial.IsAwakening && !dir.Card.gameObject.activeSelf);
+            bool shownAll = true;
+            foreach (var p in parts) if (hud.Gate(p).alpha < 0.99f) shownAll = false;
+            Check("각성 뒤 HUD 전부 등장", shownAll && (GameUI.HUD.VisibleParts & HudPart.All) == HudPart.All);
+            dir.awakeningHold = hold;
+
+            // ── 강조 설명 (화면 정지) ──
+            bool done = false;
+            int changes = 0;
+            Action<int> onStep = _ => changes++;
+            GameUI.Tutorial.StepChanged += onStep;
+            GameUI.Tutorial.Play(new[]
+            {
+                TutorialStep.World(P.transform, "기본 공격", "좌클릭으로 주먹 공격. 공격은 커서 방향을 따릅니다."),
+                TutorialStep.Hud(HudPart.Quests, "현재 목표", "게이트 소속 몬스터를 전부 잡아야 봉쇄할 수 있습니다."),
+                TutorialStep.Message("게이트", "가까이 가서 [F]로 직접 닫습니다."),
+            }, () => done = true);
+            await Wait(0.2f);
+            var win = dir.Window;
+            Check("설명 창 열림 + 1단계", GameUI.Tutorial.IsShowing && GameUI.Tutorial.StepIndex == 0 && GameUI.Tutorial.StepCount == 3);
+            Check("화면 정지 + 전투 입력 차단", Mathf.Approximately(Time.timeScale, 0f) && UIState.IsGameplayInputBlocked);
+            if (Camera.main != null) Check("월드 대상 밝힘", win.HasHole);
+            Eq("아래 글자", win.footerText.text, "[Space] 다음   1/3");
+            win.RaiseNext();
+            Check("바로 연타 → 무시 (입력 보호)", GameUI.Tutorial.StepIndex == 0);
+            var router = Find<UIInputRouter>();
+            Check("설명 중 ESC·Tab 단축키 막힘", router != null && (bool)Call(router, "HotkeysBlocked", UIManager.Instance));
+
+            GameUI.Tutorial.Next();
+            await Wait(0.2f);
+            var qr = hud.PartRoot(HudPart.Quests);
+            Check("2단계: 퀘스트 목록 밝힘", GameUI.Tutorial.StepIndex == 1 && win.HasHole && qr != null);
+            if (qr != null)
+            {
+                var want = win.FromRect(qr, 0f);
+                Check("밝힌 칸이 퀘스트 목록을 덮음", want.HasValue && Contains(win.Hole, want.Value.center));
+            }
+            var root = (RectTransform)win.transform;
+            Rect cr = new Rect(win.callout.anchoredPosition, win.callout.sizeDelta);
+            Check("설명 칸이 화면 안", cr.xMin >= root.rect.xMin && cr.xMax <= root.rect.xMax && cr.yMin >= root.rect.yMin && cr.yMax <= root.rect.yMax,
+                $"{cr} / {root.rect}");
+            GameUI.Tutorial.Next();
+            await Wait(0.1f);
+            Check("3단계: 대상 없음 → 화면 전체 어둡게", GameUI.Tutorial.StepIndex == 2 && !win.HasHole);
+            Eq("마지막은 '확인'", win.footerText.text, "[Space] 확인   3/3");
+            GameUI.Tutorial.Next();
+            await Wait(0.3f);
+            Check("끝 → 콜백 + 창 닫힘 + 게임 재개", done && !win.IsOpen && Time.timeScale > 0.99f && !UIState.IsGameplayInputBlocked);
+            Check("단계 이벤트 3번", changes == 3, changes.ToString());
+            GameUI.Tutorial.StepChanged -= onStep;
+
+            // ── 상태창 설명 (3장 6단계) ──
+            var sw = UIManager.Instance.GetWindow(ScreenId.Status) as StatusWindow;
+            Check("상태창 있음", sw != null);
+            if (sw == null) return;
+            int pages = 0;
+            foreach (var pg in sw.pages) if (pg != null) pages++;
+            bool tourDone = false;
+            GameUI.Tutorial.PlayStatusTour(() => tourDone = true);
+            await Wait(0.4f);
+            var swGroup = sw.GetComponent<CanvasGroup>();
+            Check("상태창 열림 + 설명 중엔 버튼 잠금", sw.IsOpen && swGroup != null && !swGroup.interactable);
+            Check("단계 수 = 소개 + 탭 수 + 포인트", GameUI.Tutorial.StepCount == pages + 2, $"{GameUI.Tutorial.StepCount} ≠ {pages + 2}");
+            GameUI.Tutorial.Next(); // 첫 탭
+            GameUI.Tutorial.Next(); // 둘째 탭 (퀘스트)
+            await Wait(0.3f);
+            Check("탭 단계 → 그 탭으로 바뀜", sw.CurrentTab == StatusTab.Quests, sw.CurrentTab.ToString());
+            if (sw.tabButtons.Length > 1 && sw.tabButtons[1] != null)
+            {
+                var tb = win.FromRect((RectTransform)sw.tabButtons[1].transform, 0f);
+                Check("탭 버튼을 밝힘", tb.HasValue && win.HasHole && Contains(win.Hole, tb.Value.center));
+            }
+            while (GameUI.Tutorial.IsShowing) { GameUI.Tutorial.Next(); await Wait(0.05f); }
+            await Wait(0.3f);
+            Check("끝 → 콜백 · 상태창은 열린 채 상점 탭 · 버튼 다시 켜짐", tourDone && sw.IsOpen && sw.CurrentTab == StatusTab.Shop && swGroup.interactable,
+                $"done {tourDone}, open {sw.IsOpen}, tab {sw.CurrentTab}, interactable {swGroup.interactable}");
+            UIManager.Instance.CloseAll();
+            await Wait(0.3f);
+            Check("상태창 닫으면 게임 재개", Time.timeScale > 0.99f);
+        }
+
+        // ───────────────────────────── v0.7 지역 이름·저체력·화면 밖 화살표·상호작용 ─────────────────────────────
+        static async Task V07()
+        {
+            await ToCombat();
+            P.ChangeHP(9999); await Wait(0.3f);
+
+            // 지역 이름
+            var area = Hud.areaName;
+            Check("지역 이름 뷰 연결 (GameUI.Area)", area != null && ReferenceEquals(GameUI.Area, area));
+            var art = (RectTransform)area.transform;
+            Check("위쪽 가운데 배치", Mathf.Approximately(art.anchorMin.x, 0.5f) && Mathf.Approximately(art.anchorMin.y, 1f));
+            GameUI.Area.Show("테스트 지역", "부제", 1.0f); await Wait(1.0f);
+            Check("Show → 부드럽게 나타남", area.IsShowing && area.group.alpha > 0.9f, $"alpha {area.group.alpha:0.00}");
+            Eq("이름 표시", area.nameText.text, "테스트 지역");
+            Check("부제 표시", area.subtitleText.gameObject.activeSelf && area.subtitleText.text == "부제");
+            await Wait(2.2f);
+            Check("유지 후 사라짐", area.group.alpha < 0.05f, $"alpha {area.group.alpha:0.00}");
+            GameUI.Area.Show("테스트 지역"); await Wait(0.4f);
+            Check("같은 이름 바로 다시 → 무시 (경계 왕복 깜빡임 방지)", area.group.alpha < 0.05f);
+            var trig = new GameObject("SelfTest_AreaTrigger").AddComponent<AreaNameTrigger>();
+            try
+            {
+                trig.areaName = "트리거 지역";
+                trig.Enter(); await Wait(0.9f);
+                Eq("AreaNameTrigger.Enter → 이름 표시", area.nameText.text, "트리거 지역");
+                area.Hide();
+            }
+            finally { UnityEngine.Object.Destroy(trig.gameObject); }
+
+            // 저체력 경고
+            var low = Hud.lowHealth;
+            Check("저체력 뷰 연결", low != null && low.vignette != null);
+            Check("체력 가득 → 비네트 없음", !low.IsActive && low.CurrentAlpha < 0.01f);
+            P.ChangeHP(-80); await Wait(1.2f);
+            Check("체력 20% → 붉은 비네트 ON", low.IsActive && low.vignette.enabled && low.CurrentAlpha > 0.05f, $"alpha {low.CurrentAlpha:0.00}");
+            P.ChangeHP(-15); await Wait(0.6f);
+            Check("더 낮을수록 진해짐", low.Intensity > 0.6f, $"intensity {low.Intensity:0.00}");
+            P.ChangeHP(9999); await Wait(1.5f);
+            Check("회복 → 부드럽게 꺼짐", !low.IsActive && low.CurrentAlpha < 0.02f, $"alpha {low.CurrentAlpha:0.00}");
+
+            // 체력 상태 색
+            var hv = Hud.health;
+            P.ChangeHP(9999); await Wait(0.5f);
+            Check("체력 가득 → 기본(하늘색) 바", hv.State == 0 && hv.stateFill.sprite == hv.normalSprite);
+            P.ChangeHP(-50); await Wait(0.5f);
+            Check("체력 50% → 노랑 바", hv.State == 1 && hv.stateFill.sprite == hv.cautionSprite && hv.cautionSprite != null);
+            P.ChangeHP(-25); await Wait(0.5f);
+            Check("체력 25% → 빨강 바", hv.State == 2 && hv.stateFill.sprite == hv.dangerSprite && hv.dangerSprite != null);
+            P.ChangeHP(9999); await Wait(0.5f);
+            Check("회복 → 다시 하늘색", hv.State == 0 && hv.stateFill.sprite == hv.normalSprite);
+
+            // 랭크 승급 연출
+            var ru = Find<RankUpView>();
+            Check("랭크 승급 연출 뷰 있음", ru != null);
+            P.PromoteRank(); await Wait(0.3f);
+            Check("승급 → 연출 재생 + 팡파레", ru.IsPlaying && ru.group.alpha > 0.9f && Find<UISoundPlayer>().LastPlayed == UISound.RankUp);
+            await Wait(1.2f);
+            Eq("새 랭크가 솟아오름", ru.newRankText.text, P.Rank.ToString());
+            Check("RANK UP 글자 표시", ru.titleText.alpha > 0.9f);
+            await Wait(2.5f);
+            Check("약 3초 뒤 사라짐", !ru.IsPlaying && ru.group.alpha < 0.05f);
+
+            // 회복 초록 번쩍임
+            var heal = Hud.healFlash;
+            P.ChangeHP(-50); await Wait(0.8f);
+            int flashes = heal.FlashCount;
+            P.ChangeHP(30); await Wait(0.1f);
+            Check("회복 → 초록 비네트 번쩍", heal.FlashCount == flashes + 1 && heal.CurrentAlpha > 0.1f, $"alpha {heal.CurrentAlpha:0.00}");
+            await Wait(0.8f);
+            Check("짧게 나오고 사라짐 (0.6초 안)", heal.CurrentAlpha < 0.02f, $"alpha {heal.CurrentAlpha:0.00}");
+            P.ChangeHP(-999); await Wait(0.3f); P.ChangeHP(9999); await Wait(0.2f);
+            Check("0 → 가득(재도전 복구)은 번쩍 없음", heal.CurrentAlpha < 0.02f);
+            await Wait(1.0f);
+
+            // 쿨타임: 어둡게 + 도는 바늘 + 완료 점멸 (스킬·아이템)
+            var qv = Hud.skills.slots[0];
+            ((IGrowthShopSource)P).TryBuySkill("sword_wave"); await Wait(0.2f); // v1.3: 기술은 사야 Q에 장착됨 (검기 4초)
+            P.UseSkill(SkillSlot.Q); await Wait(0.3f);
+            Check("스킬 대기 중 → 아이콘 어둡게", qv.cooldown.IsDimmed && qv.icon.color.r < 0.5f, $"r {qv.icon.color.r:0.00}");
+            Check("스킬 대기 중 → 도는 바늘 표시", qv.cooldown.sweepHand != null && qv.cooldown.sweepHand.gameObject.activeSelf);
+            float a1 = qv.cooldown.sweepHand.localEulerAngles.z; await Wait(0.5f);
+            Check("바늘이 돈다", Mathf.Abs(Mathf.DeltaAngle(a1, qv.cooldown.sweepHand.localEulerAngles.z)) > 10f);
+            var iv4 = Hud.items.slots[3];
+            P.AddItem(3); await Wait(1.6f);
+            P.UseItem(3); await Wait(0.3f);
+            Check("아이템 대기 중 → 아이콘 어둡게 + 쿨타임", iv4.cooldown.IsDimmed && iv4.cooldown.overlay.enabled);
+            await Wait(1.3f);
+            Check("아이템 쿨타임 끝 → 밝게 점멸", !iv4.cooldown.IsDimmed && (iv4.cooldown.IsReadyFlashing || iv4.icon.color.r > 0.9f));
+            await Wait(0.5f);
+            Check("점멸 후 원래 밝기", iv4.icon.color.r > 0.9f && !iv4.cooldown.IsReadyFlashing);
+            await Wait(4.5f); // Q 쿨타임 끝까지
+            Check("스킬 쿨타임 끝 → 원래 밝기", !qv.cooldown.IsDimmed && qv.icon.color.r > 0.9f);
+
+            // 사용 불가도 어둡게
+            var ev = Hud.skills.slots[1];
+            if (P.GetEquipped(SkillSlot.E) == null) Check("빈 스킬 칸 → 어둡게", ev.icon.color.r < 0.5f, $"r {ev.icon.color.r:0.00}");
+            while (P.GetCount(0) > 0) { P.UseItem(0); await Wait(1.6f); }
+            await Wait(1.0f);
+            Check("수량 0 아이템 → 어둡게 (쿨타임 끝나도 유지)", Hud.items.slots[0].icon.color.r < 0.5f, $"r {Hud.items.slots[0].icon.color.r:0.00}");
+            P.AddItem(0); await Wait(0.3f);
+            Check("다시 생기면 밝게", Hud.items.slots[0].icon.color.r > 0.9f);
+
+            // 버프 테두리
+            var edges = Hud.buffEdges;
+            var atk = P.GetItem(1); var def = P.GetItem(2); var spd = P.GetItem(3);
+            P.AddItem(1); P.AddItem(2); P.AddItem(3);
+            edges.Shown.Clear();
+            P.UseItem(3); await Wait(0.3f);
+            Check("버프 1개 → 그 색 테두리", edges.ActiveCount == 1 && edges.CurrentItem == spd && edges.CurrentAlpha > 0.1f);
+            P.UseItem(1); await Wait(0.1f);
+            Check("새 버프 → 그 색부터 바로", edges.CurrentItem == atk);
+            P.UseItem(2); await Wait(0.1f);
+            Check("버프 3개 활성", edges.ActiveCount == 3, $"{edges.ActiveCount}");
+            edges.Shown.Clear();
+            await Wait(2.5f);
+            Check("같은 자리에서 주황·파랑·초록이 번갈아 점멸", edges.Shown.Contains(atk) && edges.Shown.Contains(def) && edges.Shown.Contains(spd), $"{edges.Shown.Count}색");
+
+            // 화면 밖 화살표
+            var ind = Hud.indicators;
+            var cam = Camera.main;
+            var far = new GameObject("SelfTest_FarGate").transform;
+            var near = new GameObject("SelfTest_NearBoss").transform;
+            far.position = P.transform.position + new Vector3(-80f, 0f, 0f);
+            near.position = cam.transform.position + cam.transform.forward * 10f + Vector3.down * 1f;
+            try
+            {
+                GameUI.Indicators.Track(far, IndicatorKind.Gate);
+                GameUI.Indicators.Track(near, IndicatorKind.Boss, "보스");
+                await Wait(0.6f);
+                Check("추적 2개", ind.Count == 2, $"Count {ind.Count}");
+                Check("화면 밖 대상만 화살표", ind.VisibleCount == 1, $"Visible {ind.VisibleCount}");
+                near.position = P.transform.position + new Vector3(90f, 0f, 0f); await Wait(0.6f);
+                Check("화면 밖으로 나가면 화살표 생김", ind.VisibleCount == 2, $"Visible {ind.VisibleCount}");
+                UnityEngine.Object.Destroy(far.gameObject); await Wait(0.3f);
+                Check("대상 파괴 → 자동 해제", ind.Count == 1, $"Count {ind.Count}");
+                GameUI.Indicators.Untrack(near);
+                Check("Untrack → 0개", ind.Count == 0);
+            }
+            finally
+            {
+                GameUI.Indicators.Clear();
+                if (far != null) UnityEngine.Object.Destroy(far.gameObject);
+                if (near != null) UnityEngine.Object.Destroy(near.gameObject);
+            }
+
+            // 상호작용 안내
+            var pr = Hud.prompt;
+            var target = new GameObject("SelfTest_PromptTarget").transform;
+            target.position = cam.transform.position + cam.transform.forward * 10f + Vector3.down * 2f;
+            var link = new GameObject("SelfTest_PromptLink").AddComponent<InteractPromptLink>();
+            link.transform.position = new Vector3(9999f, 9999f, 0f); // 처음엔 멀리
+            try
+            {
+                GameUI.Prompt.Show(target, "조사"); await Wait(0.5f);
+                Check("Show → 표시", pr.IsVisible);
+                Eq("키 글자", pr.keyText.text, "F");
+                Eq("행동 글자", pr.actionText.text, "조사");
+                GameUI.Screens.Open(ScreenId.Map); await Wait(0.5f);
+                Check("창이 열리면 숨김", !pr.IsVisible);
+                UIManager.Instance.CloseAll(); await Wait(0.5f);
+                Check("창이 닫히면 다시 표시", pr.IsVisible);
+                GameUI.Prompt.Hide(link.transform); await Wait(0.3f);
+                Check("다른 대상 Hide는 무시", pr.IsVisible);
+                GameUI.Prompt.Hide(target); await Wait(0.5f);
+                Check("Hide → 사라짐", !pr.IsVisible);
+
+                Check("플레이어 표시(UIPlayerTag) 있음", UIPlayerTag.Current != null);
+                // 플레이어 표시(UIPlayerTag)는 아바타에 있음 — 게임 로직 오브젝트(P) 자리가 아님
+                Vector3 me = UIPlayerTag.Current != null ? UIPlayerTag.Current.position : P.transform.position;
+                link.transform.position = me; await Wait(0.5f);
+                Check("InteractPromptLink: 플레이어가 가까우면 표시", GameUI.Prompt.Current == link.transform);
+                link.transform.position = me + new Vector3(50f, 0f, 0f); await Wait(0.5f);
+                Check("InteractPromptLink: 멀어지면 숨김", GameUI.Prompt.Current == null);
+
+                // F 누름
+                bool fired = false;
+                System.Action<Transform> onPress = t => fired = t == target;
+                GameUI.Prompt.Pressed += onPress;
+                GameUI.Prompt.Show(target, "조사"); await Wait(0.5f);
+                int before = pr.PressCount;
+                Check("보일 때 F → 눌림 처리", pr.Press() && pr.PressCount == before + 1);
+                Check("F → Pressed(대상) 이벤트", fired);
+                Check("연타 방지 (바로 다시 누름 무시)", !pr.Press());
+                GameUI.Prompt.Pressed -= onPress;
+                GameUI.Prompt.Hide(target); await Wait(0.5f);
+                Check("안 보일 때 F → 무시", !pr.Press());
+
+                int used = 0;
+                link.onInteract.AddListener(() => used++);
+                link.transform.position = me; await Wait(0.6f);
+                pr.Press(); await Wait(0.1f);
+                Check("InteractPromptLink.onInteract 호출", used == 1);
+            }
+            finally
+            {
+                GameUI.Prompt.Hide();
+                UnityEngine.Object.Destroy(target.gameObject);
+                UnityEngine.Object.Destroy(link.gameObject);
+            }
         }
 
         // ───────────────────────────── v0.5 게임 흐름 ─────────────────────────────
@@ -295,20 +646,23 @@ namespace OZ.UI.EditorTools
             try
             {
                 go.SetActive(true); await Wait(0.2f);
-                var g = Hud.gate;
                 gate.BeginStage(1, 2); await Wait(0.2f);
-                Eq("GateUILink.BeginStage → 0/2", g.countText.text, "게이트 0/2");
+                Eq("GateUILink.BeginStage → 퀘스트 0 / 2", QRight("gate"), "0 / 2");
                 gate.GateOpened(); await Wait(0.1f);
-                Eq("GateUILink.GateOpened → 게이트 활성", g.stateText.text, "게이트 활성");
+                Check("GateUILink.GateOpened → 게이트 줄 진행 중", QRow("gate").Info.State == QuestState.Active);
                 gate.GateSealed(); await Wait(0.2f);
-                Eq("GateUILink.GateSealed → 1/2", g.countText.text, "게이트 1/2");
+                Eq("GateUILink.GateSealed → 1 / 2", QRight("gate"), "1 / 2");
                 Check("GateUILink.GateSealed → '게이트 파괴' 띠", Hud.banner.IsShowing);
                 gate.GateOpened(); gate.GateSealed(); await Wait(0.2f);
-                Check("GateUILink 목표 달성 → 보스 구역 개방", g.bossReady.activeSelf && gate.IsBossAreaUnlocked);
+                Check("GateUILink 목표 달성 → 보스 처치 활성", QRow("boss").Info.State == QuestState.Active && gate.IsBossAreaUnlocked);
                 Hud.banner.Hide();
 
-                player.SetHP(40f, 80f); await Wait(1.0f);
-                Eq("PlayerUILink.SetHP → 40/80", Hud.health.valueText.text, "40/80");
+                // v0.8: 체력은 PlayerHealth(IHealthSource)가 관리 → 같은 방식의 테스트용 소스로 확인
+                var hpSource = new SelfTestHealth(); GameUI.Bind(hpSource);
+                hpSource.Set(40f, 80f); await Wait(1.0f);
+                Eq("IHealthSource(PlayerHealth 방식) → 40/80", Hud.health.valueText.text, "40/80");
+                Check("PlayerUILink는 체력 소스가 아님 (v0.8)", !(player is IHealthSource));
+                GameUI.Unbind(hpSource);
                 player.SetLevel(3); player.SetExp(20f, 100f); await Wait(0.3f);
                 Check("PlayerUILink.SetLevel → Lv.3", UISources.Progression == (IProgressionSource)player && player.Level == 3);
 
@@ -403,28 +757,15 @@ namespace OZ.UI.EditorTools
         {
             await ToCombat();
             var v = Hud.progression;
-            Eq("시작 Lv.1", v.levelText.text, "Lv.1");
-            Check("HUD에 SP 표시 없음 (삭제됨)", v.pointsHint == null && v.pointsText == null);
-
-            P.AddExp(40); await Wait(1.0f);
-            Near("경험치 40/100 → 바 0.4", v.expBar.fill.fillAmount, 0.4f);
-
-            P.AddExp(70); await Wait(1.0f);
-            Eq("110 누적 → Lv.2", v.levelText.text, "Lv.2");
-            Near("남은 경험치 10 → 바 0.1", v.expBar.Value, 0.1f);
-
-            P.AddExp(10000); await Wait(1.0f);
-            Eq("상한 Lv.15에서 멈춤", v.levelText.text, "Lv.15");
-            Near("최대 레벨 → 바 가득", v.expBar.Value, 1f);
-            Check("Lv.15까지 스킬 포인트 14", P.SkillPoints == 14, "SP " + P.SkillPoints);
-            P.AddExp(100); await Wait(0.3f);
-            Eq("Lv.15 이후 경험치 무시", v.levelText.text, "Lv.15");
-
+            Check("HUD에 레벨·경험치 없음 (기획서 4장: 레벨·경험치 시스템 없음)", v.levelText == null && v.expBar == null);
+            Check("HUD에 SP 표시 없음", v.pointsHint == null && v.pointsText == null);
+            int points = ((IPointsSource)P).Points;
             Eq("랭크 F급", v.rankText.text, "F급");
             P.PromoteRank(); await Wait(0.3f);
-            Eq("승급 → E급", v.rankText.text, "E급");
+            Eq("승급 → E급 (1스테이지 보스)", v.rankText.text, "E급");
             P.PromoteRank(); await Wait(0.3f);
-            Eq("승급 → D급", v.rankText.text, "D급");
+            Eq("승급 → D급 (2스테이지 보스)", v.rankText.text, "D급");
+            Check("랭크는 기록일 뿐 — 포인트·스탯 변화 없음 (8장)", ((IPointsSource)P).Points == points && P.GetStatLevel(StatKind.Strength) == 0);
         }
 
         static async Task Skills()
@@ -432,108 +773,85 @@ namespace OZ.UI.EditorTools
             await ToCombat();
             var bar = Hud.skills;
             SkillSlotView q = bar.slots[0], e = bar.slots[1], r = bar.slots[2];
-            Check("Q 시작 습득(잠금 해제)", !q.lockOverlay.activeSelf);
-            Check("E 미습득 잠금", e.lockOverlay.activeSelf);
-            Check("R 미습득 잠금", r.lockOverlay.activeSelf);
-            Check("아이콘 표시(검술 Q)", q.icon.enabled && q.icon.sprite != null);
+            var lo = (ISkillLoadoutSource)P;
+            var shop = (IGrowthShopSource)P;
+            int Pts() => ((IPointsSource)P).Points;
+
+            // 기획데이터 1·5장: 각성 1000P, 시작 기술 없음, 기술 6종
+            Check("각성 포인트 1000", Pts() == 1000, "P " + Pts());
+            Check("시작 기술 없음 → Q/E/R 빈 칸 (잠금 표시)", q.lockOverlay.activeSelf && e.lockOverlay.activeSelf && r.lockOverlay.activeSelf);
+            int phys = 0, magic = 0;
+            for (int i = 0; i < lo.SkillCount; i++) { if (lo.GetSkill(i).damageKind == SkillDamageKind.Magic) magic++; else phys++; }
+            Check("기술 6종 (물리 3 · 마법 3)", lo.SkillCount == 6 && phys == 3 && magic == 3, $"{lo.SkillCount} ({phys}/{magic})");
+            SkillOffer O(string id) { for (int i = 0; i < lo.SkillCount; i++) if (lo.GetSkill(i).id == id) return lo.GetSkill(i); return default; }
+            Check("가격 500 / 600 / 800", O("sword_wave").price == 500 && O("spin_slash").price == 600 && O("combo_slash").price == 800 && O("mana_bolt").price == 500 && O("chain_blast").price == 800);
+            Check("기본 쿨다운 4·7·12 / 5·9·13초", Mathf.Approximately(O("sword_wave").cooldown, 4f) && Mathf.Approximately(O("combo_slash").cooldown, 12f) && Mathf.Approximately(O("chain_blast").cooldown, 13f));
+            Check("강화 단계 없음 (1회 구매)", O("sword_wave").MaxRank == 1 && O("mana_field").MaxRank == 1);
+            Check("총피해 = 공격력 20 × 계수: 검기 36 · 마력장 80 · 연속 참격 75", P.GetDamage("sword_wave") == 36 && P.GetDamage("mana_field") == 80 && P.GetDamage("combo_slash") == 75);
 
             int fails = 0; SkillUseFailReason last = default;
-            Action<SkillSlot, SkillUseFailReason> onFail = (s, why) => { fails++; last = why; };
+            Action<SkillSlot, SkillUseFailReason> onFail = (sl, why) => { fails++; last = why; };
             P.SkillUseFailed += onFail;
-
-            P.UseSkill(SkillSlot.Q); await Wait(0.1f);
-            Check("Q 사용 → 쿨타임 오버레이 표시", q.cooldown.overlay.enabled);
-            Near("오버레이 거의 가득", q.cooldown.overlay.fillAmount, 1f, 0.05f);
-            Eq("남은 초 5", q.cooldown.label.text, "5");
-            await Wait(1.1f);
-            Eq("1초 뒤 4", q.cooldown.label.text, "4");
-            Near("오버레이 0.78 근처", q.cooldown.overlay.fillAmount, 0.78f, 0.05f);
-
-            P.UseSkill(SkillSlot.Q); await Wait(0.05f);
-            Check("쿨타임 중 재사용 → 실패(Cooldown)", fails == 1 && last == SkillUseFailReason.Cooldown);
-            P.UseSkill(SkillSlot.E); await Wait(0.05f);
-            Check("미습득 E 사용 → 실패(NotLearned)", fails == 2 && last == SkillUseFailReason.NotLearned);
-
-            await Wait(4.2f);
-            Check("쿨타임 끝 → 오버레이 꺼짐", !q.cooldown.overlay.enabled);
-            Eq("쿨타임 끝 → 숫자 지움", q.cooldown.label.text, "");
-
-            // 스킬 창 / 투자 규칙
-            string reason;
-            Check("Lv.1에서 E 투자 불가(포인트 없음 또는 레벨)", !P.CanInvest(SkillSlot.E, out reason));
-            P.AddExp(150); await Wait(0.2f); // Lv.2, SP 1 (ISkillSource 호환 규칙 = 트리의 다음 노드)
-            Check("Lv.2·SP1 → E 습득 가능", P.CanInvest(SkillSlot.E, out _));
-            Check("Lv.2 → R은 레벨 부족", !P.CanInvest(SkillSlot.R, out reason) && reason == "Lv.4 필요", "사유: " + reason);
-
-            // 스킬 트리 창 (K) — 노드 해금 · 택1 · 초기화
-            GameUI.Screens.Open(ScreenId.SkillWindow); await Wait(0.4f);
-            var win = Find<SkillTreeWindow>();
-            var tree = P.Tree;
-            SkillNodeView V(string id) { foreach (var nv in win.Views) if (nv.Node.id == id) return nv; return null; }
-            Eq("트리 창 포인트 1", win.pointsText.text, "스킬 포인트  1");
-            Check("노드 전부 생성", win.Views.Count == tree.nodes.Count, $"{win.Views.Count} / {tree.nodes.Count}");
-            Check("데이터 오류 없음", tree.Validate().Count == 0, string.Join(", ", tree.Validate()));
-            Check("시작 Q(검술) 해금 상태", V("sword_q").State == SkillNodeState.Unlocked);
-            Check("Q 마법은 택1로 막힘", V("magic_q").State == SkillNodeState.Blocked);
-            Check("E 검술/마법 둘 다 해금 가능", V("sword_e").State == SkillNodeState.Available && V("magic_e").State == SkillNodeState.Available);
-            Check("R은 Lv.4 전까지 잠김", V("sword_r").State == SkillNodeState.Locked);
-
-            V("magic_e").button.onClick.Invoke(); await Wait(0.3f);
-            Check("E 마법 선택 → 해금", P.IsUnlocked("magic_e"));
-            Eq("포인트 0", win.pointsText.text, "스킬 포인트  0");
-            Check("E 검술은 막힘", V("sword_e").State == SkillNodeState.Blocked);
-            Check("HUD E = 마법 스킬 아이콘", e.icon.sprite == P.GetSkill(SkillSlot.E).icon && P.GetSkill(SkillSlot.E).playerClass == PlayerClass.Magic);
-            Check("HUD E 잠금 해제", !e.lockOverlay.activeSelf);
-            Eq("HUD E 단계 점 1개", e.rankText.text, "·");
-
-            V("magic_e_2").button.onClick.Invoke(); await Wait(0.3f);
-            Check("레벨 부족 노드 → 거부", !P.IsUnlocked("magic_e_2"));
-            Eq("거부 사유 표시", win.detailStatus.text, "Lv.3 필요");
-
-            P.AddExp(10000); await Wait(0.3f); // Lv.15, SP 13
-            Eq("Lv.15 (최대) 표시", win.levelText.text, "Lv.15  (최대)");
-            Eq("포인트 13", win.pointsText.text, "스킬 포인트  13");
-            V("magic_e_2").button.onClick.Invoke(); await Wait(0.1f);
-            V("magic_e_3").button.onClick.Invoke(); await Wait(0.3f);
-            Check("E 3단계", P.GetRank(SkillSlot.E) == 3);
-            Eq("HUD E 단계 점 3개", e.rankText.text, "···");
-            Check("ISkillSource 호환: 최대 단계 투자 거부", !P.TryInvest(SkillSlot.E));
-            V("p_cdr").button.onClick.Invoke(); await Wait(0.1f);
-            Check("선행 패시브 없이 거부", !P.IsUnlocked("p_cdr"));
-
-            win.resetButton.onClick.Invoke(); await Wait(0.1f);
-            Check("초기화 첫 클릭은 확인 대기 (아무것도 안 지움)", P.IsUnlocked("magic_e"));
-            Eq("초기화 버튼: 한 번 더", win.resetLabel.text, "한 번 더: 초기화");
-            win.resetButton.onClick.Invoke(); await Wait(0.3f);
-            Check("초기화 → E 해제", !P.IsUnlocked("magic_e") && !P.IsUnlocked("magic_e_3"));
-            Check("초기화해도 시작 Q 유지", P.IsUnlocked("sword_q"));
-            Eq("포인트 환급 → 14", win.pointsText.text, "스킬 포인트  14");
-            Check("초기화 후 E 검술 다시 선택 가능", V("sword_e").State == SkillNodeState.Available);
-            Check("HUD E 다시 잠금", e.lockOverlay.activeSelf);
-            Check("찍은 게 없으면 초기화 버튼 비활성", !win.resetButton.interactable);
-            GameUI.Screens.Close(ScreenId.SkillWindow);
-
-            // 데이터 에셋 수치 변경 → UI 반영
-            var qData = P.GetSkill(SkillSlot.Q);
-            var backup = qData.ranks[0];
             try
             {
-                var changed = backup; changed.cooldown = 2f;
-                qData.ranks[0] = changed;
-                P.UseSkill(SkillSlot.Q); await Wait(0.1f);
-                Eq("SkillData 쿨타임 5→2 수정 → HUD 2초", q.cooldown.label.text, "2");
-            }
-            finally
-            {
-                qData.ranks[0] = backup; // 에셋 원복
-                EditorUtility.SetDirty(qData);
-            }
-            P.SkillUseFailed -= onFail;
-            await Wait(2.2f);
+                P.UseSkill(SkillSlot.Q); await Wait(0.05f);
+                Check("빈 Q 사용 → 실패(NotLearned)", fails == 1 && last == SkillUseFailReason.NotLearned);
 
-            // 계열 변경 → 아이콘 교체
-            await ToCombat(PlayerClass.Magic);
-            Check("마법 계열 → Q 아이콘 교체", q.icon.sprite == P.GetSkill(SkillSlot.Q).icon && P.GetSkill(SkillSlot.Q).playerClass == PlayerClass.Magic);
+                Check("검기 구매", shop.TryBuySkill("sword_wave") == ShopBuyResult.Success); await Wait(0.2f);
+                Check("1000 → 500P", Pts() == 500, "P " + Pts());
+                Check("처음 산 기술은 빈 칸(Q)에 바로 장착", lo.GetEquipped(SkillSlot.Q) == "sword_wave" && !q.lockOverlay.activeSelf);
+                Check("HUD Q 아이콘", q.icon.enabled && q.icon.sprite != null);
+                Eq("강화 단계 점 없음", q.rankText.text, "");
+                Check("같은 기술 다시 구매 불가 (영구 보유)", shop.TryBuySkill("sword_wave") == ShopBuyResult.LimitReached && Pts() == 500);
+
+                P.UseSkill(SkillSlot.Q); await Wait(0.1f);
+                Check("Q 사용 → 쿨타임 오버레이", q.cooldown.overlay.enabled);
+                Near("오버레이 거의 가득", q.cooldown.overlay.fillAmount, 1f, 0.05f);
+                Eq("남은 초 4 (검기 4초)", q.cooldown.label.text, "4");
+                await Wait(1.1f);
+                Eq("1초 뒤 3", q.cooldown.label.text, "3");
+                P.UseSkill(SkillSlot.Q); await Wait(0.05f);
+                Check("쿨타임 중 재사용 → 실패(Cooldown)", fails == 2 && last == SkillUseFailReason.Cooldown);
+
+                // 물리·마법 섞어 장착 (6장 기본안: 직업 선택 없음)
+                Check("마력탄 구매 → 빈 칸(E)에 장착", shop.TryBuySkill("mana_bolt") == ShopBuyResult.Success && lo.GetEquipped(SkillSlot.E) == "mana_bolt"); await Wait(0.2f);
+                Check("물리(Q) + 마법(E) 함께 장착", O(lo.GetEquipped(SkillSlot.Q)).damageKind == SkillDamageKind.Physical && O(lo.GetEquipped(SkillSlot.E)).damageKind == SkillDamageKind.Magic);
+                Check("포인트 0 → 회전 베기(600) 구매 거부", shop.TryBuySkill("spin_slash") == ShopBuyResult.NotEnoughCurrency && !lo.IsOwned("spin_slash") && Pts() == 0);
+
+                // 같은 기술은 한 칸만 · 장착을 바꿔도 남은 쿨다운 유지 (5·6장)
+                lo.TryEquip(SkillSlot.R, "sword_wave"); await Wait(0.2f);
+                Check("같은 기술은 한 칸만 (Q → R로 옮겨짐)", lo.GetEquipped(SkillSlot.Q) == null && lo.GetEquipped(SkillSlot.R) == "sword_wave");
+                Check("장착을 옮겨도 남은 쿨다운 유지", lo.GetCooldownRemaining(SkillSlot.R) > 1.5f && r.cooldown.overlay.enabled, $"{lo.GetCooldownRemaining(SkillSlot.R):0.0}s");
+                Check("빈 Q 다시 잠금 표시", q.lockOverlay.activeSelf);
+            }
+            finally { P.SkillUseFailed -= onFail; }
+
+            // 스탯 (기획데이터 4장)
+            P.AddPoints(2000); await Wait(0.1f);
+            Check("힘 첫 가격 200", P.GetStatPrice(StatKind.Strength) == 200);
+            Check("힘 구매", P.TryBuyStat(StatKind.Strength) == ShopBuyResult.Success);
+            Check("물리 공격력 20 → 23, 다음 가격 250", Mathf.Approximately(P.GetStatValue(StatKind.Strength), 23f) && P.GetStatPrice(StatKind.Strength) == 250);
+            Check("검기 피해 36 → 41 (23 × 1.8 반올림)", P.GetDamage("sword_wave") == 41, "피해 " + P.GetDamage("sword_wave"));
+            Check("마법 피해는 그대로 (마력탄 33)", P.GetDamage("mana_bolt") == 33);
+            P.ChangeHP(-30); await Wait(0.2f);
+            Check("체력 구매", P.TryBuyStat(StatKind.Vitality) == ShopBuyResult.Success); await Wait(0.5f);
+            Eq("최대 HP +12, 현재 HP는 늘어난 만큼만 (70/100 → 82/112)", Hud.health.valueText.text, "82/112");
+            for (int i = 0; i < 3; i++) P.TryBuyStat(StatKind.Agility);
+            Check("민첩 상한 3회 → 더 못 삼", P.TryBuyStat(StatKind.Agility) == ShopBuyResult.LimitReached && P.GetStatLevel(StatKind.Agility) == 3);
+            Near("민첩 추가 효과 +9%", P.GetStatValue(StatKind.Agility), 0.09f, 0.001f);
+            Check("남은 포인트 2000 − 200 − 200 − 750 = 850", Pts() == 850, "P " + Pts());
+
+            // 사망·재도전에도 구매·장착 유지 (8장)
+            P.ResetAll(); await Wait(0.3f);
+            Check("재도전(ResetAll) 후에도 기술·장착·포인트·스탯 유지", lo.IsOwned("sword_wave") && lo.GetEquipped(SkillSlot.R) == "sword_wave" && Pts() == 850 && P.GetStatLevel(StatKind.Strength) == 1);
+
+            // K → 상태창 캐릭터 탭 (스킬 트리 창 대신)
+            var router = Find<UIInputRouter>();
+            Call(router, "ToggleStatus", (StatusTab?)StatusTab.Character); await Wait(0.4f);
+            var sw = UIManager.Instance.GetWindow(ScreenId.Status) as StatusWindow;
+            Check("K → 상태창 캐릭터 탭 + 시간 정지", sw != null && sw.IsOpen && sw.CurrentTab == StatusTab.Character && Time.timeScale == 0f, sw != null ? $"{sw.IsOpen} {sw.CurrentTab} ts {Time.timeScale}" : "상태창 없음");
+            UIManager.Instance.CloseAll(); await Wait(0.3f);
+            Check("상태창 닫힘 → 시간 다시 흐름", Time.timeScale == 1f);
         }
 
         static async Task Items()
@@ -568,9 +886,14 @@ namespace OZ.UI.EditorTools
             P.UseItem(0); await Wait(1.0f);
             Eq("회복제(30%) → 50→80", Hud.health.valueText.text, "80/100");
             Eq("회복제 3→2", items.slots[0].countText.text, "2");
+            await Wait(0.7f); // v0.7 샘플 아이템 쿨타임 1.5초
             P.UseItem(0); await Wait(1.0f);
             Eq("회복은 최대 체력 초과 안 함", Hud.health.valueText.text, "100/100");
             P.ItemUseFailed -= onFail;
+            for (int i = 0; i < 8; i++) P.AddItem(2);
+            await Wait(0.2f);
+            Eq("종류별 최대 5개 (기획데이터 9장)", items.slots[2].countText.text, "5");
+            P.ResetAll(); await Wait(0.2f);
         }
 
         static int BuffCount()
@@ -587,35 +910,11 @@ namespace OZ.UI.EditorTools
             return null;
         }
 
-        static async Task Inventory()
+        static bool HasAlarm(string kind, string main = null)
         {
-            await ToCombat();
-            GameUI.Screens.Open(ScreenId.Inventory); await Wait(0.4f);
-            var w = Find<InventoryWindow>();
-            var slots = Get<List<InventorySlotView>>(w, "_slots");
-            Check("슬롯 24칸 생성", slots != null && slots.Count == 24, "칸 " + slots?.Count);
-            Eq("0번 칸 회복제 수량 3", slots[0].countText.text, "3");
-            Check("열쇠(1개)는 수량 숫자 숨김", slots[4].countText.text == "" && slots[4].icon.enabled);
-
-            P.TryMove(0, 10); await Wait(0.2f);
-            Check("이동 0→10: 10번에 아이콘", slots[10].icon.enabled && !slots[0].icon.enabled);
-            Eq("퀵슬롯 수량은 그대로 3", Hud.items.slots[0].countText.text, "3");
-
-            P.TryMove(10, 1); await Wait(0.2f);
-            Check("교환 10↔1", slots[1].icon.sprite == P.GetItem(0).icon && slots[10].icon.sprite == P.GetItem(1).icon);
-
-            Check("열쇠 아이템 사용 불가", !P.TryUse(4));
-            P.TryUse(1); await Wait(0.2f);
-            Eq("인벤토리에서 회복제 사용 → 퀵슬롯 2", Hud.items.slots[0].countText.text, "2");
-
-            int toasts0 = ToastCount();
-            for (int i = 0; i < 400; i++) P.AddItem(0);
-            await Wait(0.3f);
-            Check("가득 참 → 경고 알림", ToastCount() > toasts0 || ToastTexts().Contains("인벤토리가 가득 찼다"));
-            int filled = 0; for (int i = 0; i < P.Capacity; i++) if (!P.GetSlot(i).IsEmpty) filled++;
-            Check("모든 칸 사용 중", filled == P.Capacity, filled + "/" + P.Capacity);
-            Check("스택 최대 9 지킴", P.GetSlot(23).Count <= 9);
-            GameUI.Screens.Close(ScreenId.Inventory);
+            foreach (var c in Hud.systemAlarm.Cards)
+                if (c != null && c.kind.text == kind && (main == null || c.main.text == main)) return true;
+            return false;
         }
 
         static int ToastCount() => Get<IList>(Find<ToastView>(), "_live")?.Count ?? 0;
@@ -628,33 +927,175 @@ namespace OZ.UI.EditorTools
             return sb.ToString();
         }
 
+        static QuestRowView QRow(string id)
+        {
+            foreach (var r in Hud.quests.Rows) if (r.Id == id) return r;
+            return null;
+        }
+
+        static string QRight(string id) { var r = QRow(id); return r != null ? r.right.text : "(없음)"; }
+
         static async Task Gate()
         {
             await ToCombat();
-            var g = Hud.gate;
-            Eq("시작 0/3", g.countText.text, "게이트 0/3");
-            Eq("게이트 활성", g.stateText.text, "게이트 활성");
+            Check("게이트 패널 대신 퀘스트 목록 (v0.6)", Hud.quests != null && Hud.gate == null);
+            var g = QRow(QuestListView.GateId);
+            Check("퀘스트: '게이트 봉쇄' 줄", g != null && g.title.text == "게이트 봉쇄");
+            Check("퀘스트 제목이 실제로 그려짐 (글자 수 > 0)", g != null && g.title.textInfo.characterCount > 0 && g.title.textInfo.lineInfo[0].visibleCharacterCount > 0);
+            Eq("시작 0 / 3", QRight("gate"), "0 / 3");
+            var b = QRow(QuestListView.BossId);
+            Check("퀘스트: '보스 처치' 잠김 + '게이트 후'", b != null && b.Info.State == QuestState.Locked && b.right.text == "게이트 후");
+            Check("목록 순서: 게이트 → 보스", Hud.quests.Rows.Count >= 2 && Hud.quests.Rows[0].Id == "gate" && Hud.quests.Rows[1].Id == "boss");
             var banner = Hud.banner;
             P.SealGate(); await Wait(0.4f);
-            Eq("봉쇄 → 1/3", g.countText.text, "게이트 1/3");
+            Eq("봉쇄 → 1 / 3", QRight("gate"), "1 / 3");
+            Near("진행 막대 1/3", QRow("gate").barFill.fillAmount, 1f / 3f, 0.03f);
             Check("봉쇄 → '게이트 파괴' 띠 표시", banner.IsShowing && banner.group.alpha > 0.5f);
             Eq("띠 제목", banner.titleText.text, "게이트 파괴");
             Eq("띠 부제", banner.subtitleText.text, "1 / 3");
             await Wait(banner.fadeIn + banner.gateHold + banner.fadeOut + 0.3f);
             Check("일정 시간 뒤 띠 사라짐", !banner.IsShowing && banner.group.alpha < 0.01f);
-            Eq("다음 게이트 탐색", g.stateText.text, "다음 게이트 탐색");
             P.SealGate(); await Wait(0.1f);
-            Eq("비활성 상태 봉쇄 무시(중복 반영 X)", g.countText.text, "게이트 1/3");
-            P.OpenGate(); P.SealGate(); P.OpenGate(); P.SealGate(); await Wait(0.3f);
-            Eq("3/3", g.countText.text, "게이트 3/3");
-            Check("보스 구역 개방 표시", g.bossReady.activeSelf);
-            Eq("상태 문구", g.stateText.text, "보스 구역 개방");
+            Eq("비활성 상태 봉쇄 무시(중복 반영 X)", QRight("gate"), "1 / 3");
+            Hud.systemAlarm.ClearAll();
+            P.OpenGate(); P.SealGate(); await Wait(0.3f);
+            Check("2/3 에서는 보스 알림 없음", !HasAlarm("보스 구역"));
+            P.OpenGate(); P.SealGate(); await Wait(0.3f);
+            Check("3/3 → SYSTEM '보스 구역 개방' 알림 (v0.9)", HasAlarm("보스 구역", "보스 구역 개방"));
+            Check("3/3 → 게이트 줄 완료(체크)", QRow("gate").Info.State == QuestState.Done && QRow("gate").check.gameObject.activeSelf);
+            Check("보스 처치 줄 활성", QRow("boss").Info.State == QuestState.Active);
             Eq("마지막 게이트 → 띠 부제에 보스 구역 개방", banner.subtitleText.text, "3 / 3  ·  보스 구역 개방");
             P.OpenGate(); P.SealGate(); await Wait(0.1f);
-            Eq("목표 달성 후 추가 봉쇄 없음", g.countText.text, "게이트 3/3");
+            Eq("목표 달성 후 추가 봉쇄 없음", QRight("gate"), "3 / 3");
+            await Wait(Hud.quests.doneLinger + 0.6f);
+            Check("완료 줄은 잠시 뒤 목록에서 빠짐", QRow("gate") == null && QRow("boss") != null);
             P.ResetAll(); await Wait(0.3f);
-            Eq("재도전 → 0/3 복구", g.countText.text, "게이트 0/3");
-            Check("보스 개방 표시 꺼짐", !g.bossReady.activeSelf);
+            Eq("재도전 → 0 / 3 복구", QRight("gate"), "0 / 3");
+            Check("보스 처치 다시 잠김", QRow("boss").Info.State == QuestState.Locked);
+
+            // 팀원 퀘스트 API
+            GameUI.Quest.Set("kill", "감염체 처치", 0, 5, order: 5); await Wait(0.3f);
+            Eq("Quest.Set → 0 / 5", QRight("kill"), "0 / 5");
+            GameUI.Quest.SetProgress("kill", 5); await Wait(0.2f);
+            Check("목표 도달 → 자동 완료", QRow("kill").Info.State == QuestState.Done);
+            GameUI.Quest.Set("talk", "역무원과 대화"); await Wait(0.2f);
+            Eq("진행 숫자 없는 줄", QRight("talk"), "");
+            GameUI.Quest.Set("a", "A"); GameUI.Quest.Set("b", "B"); GameUI.Quest.Set("c", "C"); await Wait(0.3f);
+            int visible = 0; foreach (var r in Hud.quests.Rows) if (r.gameObject.activeSelf) visible++;
+            Check("최대 4줄까지만 표시", visible == Hud.quests.maxRows, "보이는 줄 " + visible);
+            foreach (var id in new[] { "kill", "talk", "a", "b", "c" }) GameUI.Quest.Remove(id);
+            await Wait(0.3f);
+            Check("Remove → 게이트·보스·서브(근접형 처치) 3줄만 남음", Hud.quests.Rows.Count == 3 && QRow("gate") != null && QRow("boss") != null && QRow("sub_melee") != null,
+                "줄 " + Hud.quests.Rows.Count);
+        }
+
+        static async Task HudLayout()
+        {
+            await ToCombat();
+            var canvas = Hud.GetComponentInParent<Canvas>().rootCanvas;
+            var crt = (RectTransform)canvas.transform;
+            float W = crt.rect.width;
+            float X(RectTransform rt) => crt.InverseTransformPoint(rt.TransformPoint(rt.rect.center)).x + W * 0.5f;
+            Check("스킬 Q/E/R은 화면 왼쪽 (v0.7 자리 바꿈)", X((RectTransform)Hud.skills.slots[2].transform) < W * 0.35f, "R x " + X((RectTransform)Hud.skills.slots[2].transform));
+            Check("아이템 1~4는 화면 오른쪽", X((RectTransform)Hud.items.slots[0].transform) > W * 0.6f, "1 x " + X((RectTransform)Hud.items.slots[0].transform));
+            Check("스킬·아이템 칸 36px 유지 (아이콘 2배 픽셀)", Mathf.Approximately(((RectTransform)Hud.items.slots[0].transform).rect.width, 36f));
+            var mm = Hud.transform.Find("Minimap") as RectTransform;
+            var sa = Hud.systemAlarm.GetComponent<RectTransform>();
+            Check("시스템 알림 폭 = 지도 폭", mm != null && Mathf.Approximately(mm.rect.width, sa.rect.width));
+            Check("시스템 알림은 지도 바로 아래", mm != null && Mathf.Abs((mm.anchoredPosition.y - mm.rect.height) - sa.anchoredPosition.y) <= 6f);
+            var boss = Find<BossHudView>();
+            Check("보스 바 맨 위 (y ≥ -12)", boss.barRoot.anchoredPosition.y >= -12f, "y " + boss.barRoot.anchoredPosition.y);
+        }
+
+        static async Task Sounds()
+        {
+            await ToCombat();
+            var sp = Find<UISoundPlayer>();
+            Check("UISoundPlayer 있음 + GameUI.Sound 등록", sp != null && ReferenceEquals(GameUI.Sound, sp));
+            if (sp == null) return;
+            int missing = 0;
+            foreach (UISound u in Enum.GetValues(typeof(UISound)))
+            {
+                if (u == UISound.None) continue;
+                var e = sp.soundSet != null ? sp.soundSet.Find(u) : null;
+                if (e == null || e.clips == null || e.clips.Length == 0 || e.clips[0] == null) { missing++; Log("    소리 없음: " + u); }
+            }
+            Check("모든 UISound에 소리 배정", missing == 0, missing + "개 비어 있음");
+            int sel = 0, withSound = 0;
+            foreach (var s in UIManager.Instance.GetComponentsInChildren<UnityEngine.UI.Selectable>(true)) { sel++; if (s.GetComponent<UISelectableSound>() != null) withSound++; }
+            Check("모든 버튼·토글·슬라이더에 소리 컴포넌트", sel > 0 && sel == withSound, $"{withSound}/{sel}");
+
+            async Task Expect(string name, UISound want, Action act)
+            {
+                int n = sp.PlayCount;
+                act();
+                await Wait(0.3f);
+                Check(name, sp.PlayCount > n && sp.LastPlayed == want, $"마지막 소리 {sp.LastPlayed}");
+            }
+            await Expect("지도 열기 → Open", UISound.Open, () => GameUI.Screens.Open(ScreenId.Map));
+            await Expect("닫기 → Close", UISound.Close, () => GameUI.Screens.Close(ScreenId.Map));
+            await Expect("토스트 → Toast", UISound.Toast, () => GameUI.Notify.Toast("테스트"));
+            await Expect("경고 토스트 → ToastWarning", UISound.ToastWarning, () => GameUI.Notify.Toast("경고", ToastType.Warning));
+            await Expect("시스템 알림 → SystemAlarm", UISound.SystemAlarm, () => GameUI.Notify.System("테스트", "알림"));
+            GameUI.Quest.Set("snd", "소리 테스트", 0, 3); await Wait(0.2f);
+            await Expect("퀘스트 진행 → QuestUpdate", UISound.QuestUpdate, () => GameUI.Quest.SetProgress("snd", 1));
+            await Expect("퀘스트 완료 → QuestComplete", UISound.QuestComplete, () => GameUI.Quest.SetProgress("snd", 3));
+            GameUI.Quest.Remove("snd");
+            await Expect("게이트 파괴 띠 → GateSealed", UISound.GateSealed, () => GameUI.HUD.ShowBanner("게이트 파괴", "1 / 3", 0.2f));
+            var btn = Find<PauseWindow>();
+            GameUI.Screens.Open(ScreenId.Pause); await Wait(0.3f);
+            var resume = btn != null ? btn.resumeButton : null;
+            if (resume != null)
+            {
+                int n = sp.PlayCount;
+                UnityEngine.EventSystems.ExecuteEvents.Execute(resume.gameObject, new UnityEngine.EventSystems.PointerEventData(UnityEngine.EventSystems.EventSystem.current) { button = UnityEngine.EventSystems.PointerEventData.InputButton.Left }, UnityEngine.EventSystems.ExecuteEvents.pointerClickHandler);
+                await Wait(0.3f);
+                Check("버튼 클릭 → 소리 (계속하기 = Confirm 후 창 닫힘)", sp.PlayCount > n);
+            }
+            UIManager.Instance.CloseAll();
+            float vol = UISettings.SfxVolume;
+            UISettings.SfxVolume = 0f;
+            int c0 = sp.PlayCount; GameUI.Sound.Play(UISound.Confirm);
+            Check("SFX 볼륨 0이어도 에러 없음", sp.PlayCount == c0 + 1);
+            UISettings.SfxVolume = vol;
+            await Wait(0.3f);
+        }
+
+        static async Task SystemAlarm()
+        {
+            await ToCombat();
+            var sa = Hud.systemAlarm;
+            sa.ClearAll();
+            int Pts() => ((IPointsSource)P).Points;
+            int before = Pts();
+            // 기획서 5장: 포인트는 퀘스트 완료 보상으로만 · 첫 완료에만 지급
+            GameUI.Quest.SetProgress("sub_melee", 6); await Wait(0.5f);
+            Check("서브 퀘스트 완료 → 알림 1장", sa.VisibleCount == 1, "장 수 " + sa.VisibleCount);
+            if (sa.Cards.Count > 0)
+            {
+                var card = sa.Cards[0];
+                Check("'상태창' + '… 완료' 형식", card.kind.text == "상태창" && card.main.text.Contains("완료"), card.kind.text + " / " + card.main.text);
+                Eq("보상 표시", card.sub.text, "+150 포인트");
+                Near("카드가 마스크 안 첫 자리(y 0)", card.rt.anchoredPosition.y, 0f, 1f);
+            }
+            Check("보상 150P 지급", Pts() == before + 150, $"{before} → {Pts()}");
+            GameUI.Quest.Set("sub_melee", "근접형 처치 (1회차)", 0, 6, QuestState.Active, null, 10); await Wait(0.2f);
+            GameUI.Quest.SetProgress("sub_melee", 6); await Wait(0.3f);
+            Check("같은 퀘스트 다시 완료 → 다시 지급 안 함", Pts() == before + 150, $"{before} → {Pts()}");
+
+            GameUI.Notify.System("상태창", "합치기 1", null, "selftest_merge"); await Wait(0.2f);
+            GameUI.Notify.System("상태창", "합치기 2", null, "selftest_merge"); await Wait(0.3f);
+            Check("같은 mergeKey → 새로 안 쌓고 내용만 바뀜", sa.VisibleCount == 2 && HasAlarm("상태창", "합치기 2") && !HasAlarm("상태창", "합치기 1"), "장 수 " + sa.VisibleCount);
+            GameUI.Notify.System("방송", "주변 시민은 가까운 대피소로 이동해 주십시오.", null); await Wait(0.4f);
+            Check("다른 알림은 아래로 쌓임 (3장)", sa.VisibleCount == 3);
+            Near("두 번째 카드 위치", sa.Cards[1].rt.anchoredPosition.y, -(sa.cardHeight + sa.gap), 1f);
+            GameUI.Notify.System("테스트", "4번째", null); await Wait(0.6f);
+            Check("최대 3장 유지", sa.VisibleCount <= 3);
+            await Wait(sa.holdSeconds * 3 + 2f);
+            Check("시간이 지나면 모두 지도 뒤로 사라짐", sa.VisibleCount == 0);
+            Check("토스트(우하단)엔 상태창 알림이 안 쌓임", !ToastTexts().Contains("완료"));
+            GameUI.Quest.Set("sub_melee", "근접형 처치 (1회차)", 0, 6, QuestState.Active, null, 10);
+            P.ResetAll(); await Wait(0.3f);
         }
 
         static async Task Boss()
@@ -872,13 +1313,15 @@ namespace OZ.UI.EditorTools
             bool prevSetting = UISettings.ShowDamageNumbers;
             UISettings.ShowDamageNumbers = true;
 
-            normal.TakeHit(23, false); await Wait(0.05f);
+            normal.TakeHit(23, false);
+            bool sparked = Get<List<HitSparkView>>(fx, "_sparks").Exists(s => s.active);
+            await Wait(0.05f);
             var nums = Get<List<DamageNumberView>>(fx, "_numbers");
             DamageNumberView last = Newest(nums);
             Check("일반 피해 → 숫자 1개", fx.ActiveNumberCount == 1 && last != null);
             Eq("일반 숫자 = 23", last.text.text, "23");
             Check("일반 숫자: 흰색, 12px, 라벨 없음", last.text.color == Color.white && Mathf.Approximately(last.text.fontSize, 12f) && !last.label.gameObject.activeSelf);
-            Check("타격 이펙트 재생", Get<List<HitSparkView>>(fx, "_sparks").Exists(s => s.active));
+            Check("타격 이펙트 재생", sparked);
             var bar = Get<Dictionary<IEnemyHealthSource, EnemyHealthBarView>>(fx, "_bars")[normal];
             await Wait(0.15f);
             Check("맞으면 일반 적 체력바 나타남", bar.group.alpha > 0.9f);

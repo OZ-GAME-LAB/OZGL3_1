@@ -12,8 +12,8 @@ OZGL3_1 데모의 UI 전부가 이 폴더 안에 있습니다. **팀원 폴더·
    5. `UI/Scenes/UI_Sandbox.unity` 생성
 2. **OZ > UI > Open UI Sandbox** → Play → 화면 오른쪽 위 도움말의 키로 전체 UI 확인
    - **OZ > UI > Open Subway Showcase** → 로우폴리 지하철역 임시 맵. 팀 설계(GameManager→Stage→Gate→Spawn→Pool) 모양 샘플이 로딩→스테이지 띠→게이트→보스→클리어→다음 스테이지 흐름을 돌림
-   - **OZ > UI > Install UI → SampleScene** → 팀 공용 `Assets/Scenes/SampleScene`에 UIRoot + 연결용 Link 오브젝트 설치
-3. **OZ > UI > Run Self Test** → 수치 변화 300개 항목 자동 점검 (결과: `Logs/OZ_UI_SelfTest.txt`)
+   - **OZ > UI > Install UI → MainScene** → 팀 공용 `Assets/Scenes/MainScene`에 UIRoot + 연결용 Link 오브젝트 설치
+3. **OZ > UI > Run Self Test** → 수치 변화·배치·효과음 자동 점검 (결과: `Logs/OZ_UI_SelfTest.txt`)
 
 > 팀원은 1번을 할 필요가 없습니다. 생성된 결과물이 깃에 같이 올라갑니다.
 
@@ -21,7 +21,7 @@ OZGL3_1 데모의 UI 전부가 이 폴더 안에 있습니다. **팀원 폴더·
 
 ### 0) 가장 쉬운 방법 (v0.5) — 메서드만 부르기
 
-`Assets/Scenes/SampleScene`의 **UI Links (팀원 연결용)** 오브젝트에 연결 컴포넌트가 들어 있습니다. 매니저에 드래그해서 메서드만 부르면 됩니다 (인터페이스 구현 불필요).
+`Assets/Scenes/MainScene`의 **UI Links** 오브젝트에 연결 컴포넌트가 들어 있습니다. 매니저에 드래그해서 메서드만 부르면 됩니다 (인터페이스 구현 불필요).
 
 | 팀 설계 | 부를 것 |
 |---|---|
@@ -61,10 +61,10 @@ public class Player : MonoBehaviour, IHealthSource, ISkillSource, IItemSource
 | `IHealthSource` | 플레이어 | 초상화 칸 + HP 바 + 피격/회복 연출 |
 | `IProgressionSource` | 플레이어/코어 | 레벨 · 경험치 · 헌터 랭크 · 남은 스킬 포인트 |
 | `ISkillSource` | 플레이어 | Q/E/R 아이콘 · 쿨타임 · 완료 연출 · 잠금 / 스킬 창 투자 |
-| `ISkillTreeSource` | 플레이어 | K 스킬 트리 (노드 해금·택1·초기화) — 규칙은 `SkillTreeState` 그대로 사용 |
+| `ISkillTreeSource` | 플레이어 | K 스킬 트리 (계열 트리, 습득·강화) — 규칙은 `SkillTreeState` 그대로 사용 |
 | `IItemSource` | 플레이어/코어 | 1~4 아이템 수량 · 사용 연출 · 버프 타이머 |
-| `IInventorySource` | 코어 | 인벤토리 창 (1×1 슬롯, 이동/사용) |
-| `IGateSource` | 코어 | 게이트 봉쇄 n/목표 · 보스 구역 개방 표시 |
+| `IInventorySource` | (v0.9 사용 안 함) | 인벤토리 창 — 기획서 범위 밖이라 UIRoot에서 빠짐. 아이템은 `IItemSource` 1~4 고정 슬롯만 |
+| `IGateSource` | 코어 | 퀘스트 목록 '게이트 봉쇄 n/목표' · '보스 처치' 자동 · 게이트 파괴 띠 |
 | `IBossSource` | 보스 담당 | 보스 체력바 · 페이즈 · 처치 연출 |
 
 전체 구현 예시: `UI/Scripts/Samples/DummyPlayer.cs`, `DummyBoss.cs`
@@ -74,14 +74,12 @@ public class Player : MonoBehaviour, IHealthSource, ISkillSource, IItemSource
 규칙 계산은 `SkillTreeState`에 다 들어 있어서 감싸기만 하면 됩니다 (`Samples/DummyPlayer.cs` 참고).
 
 ```csharp
-var tree = new SkillTreeState(skillTreeData);           // SkillTree_Main 에셋
-tree.Unlock("sword_q", free: true);                      // 계열 시작 스킬 (초기화해도 남음)
-if (tree.CanUnlock(id, level, points, out var why)) { points -= skillTreeData.Find(id).cost; tree.Unlock(id); }
-points += tree.Reset();                                  // 초기화 → 포인트 환급
+var tree = new SkillTreeState(classData.skillTree);     // 계열 트리: SkillTree_Sword / SkillTree_Magic
+tree.Unlock("sword_q", free: true);                      // 계열 시작 스킬 Q (1단계 보유)
+if (tree.CanUnlock(id, level, points, out var why)) { points -= classData.skillTree.Find(id).cost; tree.Unlock(id); }
 SkillData q = tree.GetSkill(SkillSlot.Q); int rank = tree.GetRank(SkillSlot.Q);   // ISkillSource에 그대로
-float hp = tree.GetStat("max_hp_pct");                   // 패시브 수치
 ```
-최대 레벨 15(임시), 레벨당 1P. Q/E/R 버튼마다 검술·마법 택1 → 2·3단계, 공용 패시브 4개.
+기획서 v0.2 검증값 (v0.9): 최대 Lv.7, 레벨당 1P → 6P. Q는 시작부터 1단계, E는 Lv.2·R은 Lv.4부터 1P로 습득, 각 3단계까지 단계당 1P (전부 찍으려면 8P → 투자처를 고름). 패시브·택1·초기화 없음. 스킬 창이 열려 있으면 시간 정지.
 
 ### 2) 한 줄 호출 (GameUI)
 
@@ -91,6 +89,9 @@ GameUI.Screens.ShowDeath();                      // 사망 화면
 GameUI.Flow.ShowLoading("불러오는 중");           // 로딩 화면 (SetLoadingProgress 0~1 → HideLoading)
 GameUI.Flow.Transition(() => LoadStage(2));      // 페이드 아웃 → 교체 → 페이드 인
 GameUI.Flow.StageIntro(1, "지하철역 승강장");      // "STAGE 1" 띠
+GameUI.Quest.Set("kill", "감염체 처치", 0, 20);   // 좌상단 퀘스트 목록 (게이트·보스 줄은 자동)
+GameUI.Notify.System("랭크 승급", "F급 → E급");    // 지도 아래 SYSTEM 알림
+GameUI.Sound.Play(UISound.Confirm);              // UI 효과음 (UI 쪽 소리는 자동)
 GameUI.Screens.ShowStageClear(1, HunterRank.E);  // "게이트 파괴" 띠 → 끝나면 UIRequests.NextStage
 GameUI.HUD.ShowBanner("게이트 파괴", "1 / 3");     // 가운데 큰 띠 (게이트 봉쇄 시엔 자동)
 GameUI.HUD.SetPortrait(playerPortraitSprite);    // HP 바 옆 초상화 칸
@@ -153,7 +154,7 @@ if (UISettings.ShowDamageNumbers) SpawnDamageText(dmg);
 ### 4) 입력 막기
 
 ```csharp
-if (UIState.IsGameplayInputBlocked) return;   // 스킬 창/인벤토리/대화 등이 열려 있으면 true
+if (UIState.IsGameplayInputBlocked) return;   // 스킬 창/지도/대화 등이 열려 있으면 true
 ```
 
 ### 5) 데이터 (ScriptableObject, 기획/팀원 입력)
@@ -166,7 +167,6 @@ if (UIState.IsGameplayInputBlocked) return;   // 스킬 창/인벤토리/대화 
 | 키 | 기능 |
 |---|---|
 | K / 패드 Select | 스킬 창 |
-| I / 패드 Y | 인벤토리 |
 | Tab · M / 패드 ↑ | 지도 |
 | ESC / 패드 Start | 닫기 → 없으면 일시정지 |
 | Q / E · 패드 LB/RB | 옵션 창 탭 전환 |
@@ -199,4 +199,8 @@ Q/E/R, 1~4 는 **플레이어 담당이 입력 처리** → UI는 이벤트만 �
 ## 공지
 
 - **TextMesh Pro 기본 리소스는 `02.parkhansol_/ThirdParty/TextMesh Pro`에 있습니다.** TMP Essentials를 다시 Import 하지 마세요 (중복 생성됨).
-- 일시정지: 스킬 창·인벤토리·지도·일시정지는 열리면 `Time.timeScale = 0` (기획서 기본안). UI 연출은 시간 정지와 무관하게 동작.
+- 일시정지: 스킬 창·지도·일시정지는 열리면 `Time.timeScale = 0` (기획서 기본안). UI 연출은 시간 정지와 무관하게 동작.
+
+
+## 효과음 출처
+`UI/Audio/KenneyInterface/` — Kenney "Interface Sounds" (CC0 1.0, www.kenney.nl). 라이선스 파일 동봉. 표기 의무 없음.

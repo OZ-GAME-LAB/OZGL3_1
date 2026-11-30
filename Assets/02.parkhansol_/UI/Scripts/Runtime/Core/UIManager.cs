@@ -20,6 +20,14 @@ namespace OZ.UI
     {
         public static UIManager Instance { get; private set; }
 
+        // v1.4: 플레이 종료(에디터 Play 해제·앱 종료) 중에는 다른 오브젝트가 먼저 파괴됐을 수 있어
+        // 입력 잠금·일시정지 해제 알림을 보내지 않는다 (팀 SceneGameLink가 파괴된 플레이어를 건드리던 예외 방지).
+        // UIState는 다음 플레이 시작 때 ResetStatics로 초기화된다.
+        static bool s_quitting;
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        static void ResetQuitFlag() { s_quitting = false; Application.quitting -= OnAppQuitting; Application.quitting += OnAppQuitting; }
+        static void OnAppQuitting() => s_quitting = true;
+
         [SerializeField] internal bool dontDestroyOnLoad = true;
         [Tooltip("PausesGame 창이 열리면 Time.timeScale = 0 (끄면 UIState.IsPausedByUI만 알림)")]
         [SerializeField] internal bool controlTimeScale = true;
@@ -57,6 +65,9 @@ namespace OZ.UI
             foreach (var w in GetComponentsInChildren<UIWindow>(true))
                 RegisterWindow(w);
 
+            // v1.3 튜토리얼 (GameUI.Tutorial): 예전 UIRoot 프리팹에도 자동으로 붙임 — 화면은 코드로 만든다
+            if (GetComponent<TutorialDirector>() == null) gameObject.AddComponent<TutorialDirector>();
+
             EnsureEventSystem();
             UISettingsApplier.Hook(); // 저장된 볼륨·화면 설정 적용
             GameUI.Register((IScreenApi)this);
@@ -66,8 +77,11 @@ namespace OZ.UI
         {
             if (Instance != this) return;
             GameUI.Unregister(this);
-            ApplyPause(false);
-            UIState.SetInputBlocked(false);
+            if (!s_quitting)
+            {
+                ApplyPause(false);
+                UIState.SetInputBlocked(false);
+            }
             Instance = null;
         }
 
@@ -152,6 +166,7 @@ namespace OZ.UI
             _stack.Remove(w);
             _stack.Add(w);
             RefreshState();
+            UISfx.Play(w.screenId == ScreenId.Death ? UISound.Death : w.openSound);
             WindowOpened?.Invoke(w);
         }
 
@@ -167,6 +182,7 @@ namespace OZ.UI
             w.CloseInternal();
             _stack.Remove(w);
             RefreshState();
+            UISfx.Play(w.closeSound);
             WindowClosed?.Invoke(w);
         }
 
@@ -199,10 +215,11 @@ namespace OZ.UI
 
         public void ShowTitle(bool canContinue) => Open(ScreenId.Title, new TitleArgs(canContinue));
         public void ShowClassSelect(IReadOnlyList<ClassData> classes) => Open(ScreenId.ClassSelect, new ClassSelectArgs(classes));
-        public void ShowDeath() => Open(ScreenId.Death);
+        // v1.5: 상점·상태창 등을 연 채 쓰러지면 사망 화면이 그 위에 겹쳐 보였음 → 열린 창을 먼저 닫고 띄움
+        public void ShowDeath() { CloseAll(); Open(ScreenId.Death); }
         public void ShowStageClear(int stageNumber, HunterRank newRank) =>
             GameUI.HUD.ShowBanner("게이트 파괴", $"STAGE {stageNumber} 클리어  ·  헌터 랭크 {newRank.ToDisplay()}", 2.5f, UIRequests.RaiseNextStage);
-        public void ShowDemoEnd() => Open(ScreenId.DemoEnd);
+        public void ShowDemoEnd() { CloseAll(); Open(ScreenId.DemoEnd); }
 
         // ───────────── 상태 ─────────────
 

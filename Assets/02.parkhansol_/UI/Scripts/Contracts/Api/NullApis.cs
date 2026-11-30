@@ -35,6 +35,29 @@ namespace OZ.UI.Contracts
             onFinished?.Invoke();
         }
         public void SetPortrait(Sprite portrait) { }
+        public void SetParts(HudPart parts, bool visible, bool animate = true) => NullLog.Once("HUD.SetParts");
+        public HudPart VisibleParts => HudPart.All | HudPart.Alarm;
+    }
+
+    /// <summary>[v1.3] UI가 없을 때: 튜토리얼 설명은 건너뛰고 콜백만 바로 부른다 (진행이 막히지 않게)</summary>
+    internal sealed class NullTutorialApi : ITutorialApi
+    {
+        public static readonly NullTutorialApi Instance = new NullTutorialApi();
+        public bool IsShowing => false;
+        public bool IsAwakening => false;
+        public int StepIndex => -1;
+        public int StepCount => 0;
+        public event Action<int> StepChanged { add { } remove { } }
+        public void Show(TutorialStep step, Action onNext = null) { NullLog.Once("Tutorial.Show"); onNext?.Invoke(); }
+        public void Play(IReadOnlyList<TutorialStep> steps, Action onFinished = null) { NullLog.Once("Tutorial.Play"); onFinished?.Invoke(); }
+        public void PlayStatusTour(Action onFinished = null) { NullLog.Once("Tutorial.PlayStatusTour"); onFinished?.Invoke(); }
+        public void Next() { }
+        public void Stop() { }
+        public void ShowAwakening(int points = 1000, HunterRank rank = HunterRank.F, Action onFinished = null, bool revealHud = true)
+        {
+            NullLog.Once("Tutorial.ShowAwakening");
+            onFinished?.Invoke();
+        }
     }
 
     internal sealed class NullDamageFxApi : IDamageFxApi
@@ -83,6 +106,24 @@ namespace OZ.UI.Contracts
     {
         public static readonly NullNotifyApi Instance = new NullNotifyApi();
         public void Toast(string message, ToastType type = ToastType.Info) => NullLog.Once("Notify.Toast");
+        public void System(string kind, string main, string sub = null, string mergeKey = null) => NullLog.Once("Notify.System");
+    }
+
+    internal sealed class NullQuestApi : IQuestApi
+    {
+        public static readonly NullQuestApi Instance = new NullQuestApi();
+        public void Set(string id, string title, int progress = 0, int target = 0, QuestState state = QuestState.Active, string hint = null, int order = 0) => NullLog.Once("Quest.Set");
+        public void SetProgress(string id, int progress, int target = -1) { }
+        public void SetState(string id, QuestState state, string hint = null) { }
+        public void Complete(string id) { }
+        public void Remove(string id) { }
+        public void Clear() { }
+        public bool TryGet(string id, out QuestInfo info) { info = default; return false; }
+        public void SetReward(string id, int rewardPoints, bool isMain = true) { }
+        public bool TryGetReward(string id, out int rewardPoints, out bool isMain) { rewardPoints = 0; isMain = true; return false; }
+        public int Count => 0;
+        public QuestInfo GetAt(int index) => default;
+        public event Action Changed { add { } remove { } }
     }
 
     internal sealed class NullMapApi : IMapApi
@@ -139,5 +180,12 @@ namespace OZ.UI.Contracts
         public Task FadeOutAsync(float duration = 0.35f) => Task.CompletedTask;
         public Task FadeInAsync(float duration = 0.35f) => Task.CompletedTask;
         public Task TransitionAsync(Func<Task> whileBlack, float duration = 0.35f) => whileBlack != null ? whileBlack() : Task.CompletedTask;
+    }
+
+    internal sealed class NullUISoundApi : IUISoundApi
+    {
+        public static readonly NullUISoundApi Instance = new NullUISoundApi();
+        public void Play(UISound sound, float volumeScale = 1f) { }
+        public bool Muted { get => true; set { } }
     }
 }

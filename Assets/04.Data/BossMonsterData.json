@@ -1,0 +1,28 @@
+[
+  {
+    "Id": "BossMonster_1",
+    "Name": "Boss1",
+    "PrefabKey": "BossMonster/01",
+    "ProjectileId": "Projectile_Boss",
+    "MonsterType": "4",
+    "HP": 500,
+    "MeleeDamage": 20,
+    "MoveSpeed": 0.2,
+    "AttackRangeX": 1.6,
+    "AttackRangeY": 1.2,
+    "PatternTriggerHpRatio": 0.5
+  },
+  {
+    "Id": "BossMonster_2",
+    "Name": "Boss2",
+    "PrefabKey": "BossMonster/01",
+    "ProjectileId": "Projectile_Boss",
+    "MonsterType": "4",
+    "HP": 800,
+    "MeleeDamage": 25,
+    "MoveSpeed": 0.3,
+    "AttackRangeX": 1.6,
+    "AttackRangeY": 1.2,
+    "PatternTriggerHpRatio": 0.7
+  }
+]
